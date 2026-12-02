@@ -1,11 +1,8 @@
-const bindings = require('bindings')('ziti_sdk_nodejs')
-
-const result = bindings.ziti_sdk_version();
 const binary = require('@mapbox/node-pre-gyp');
 const path = require('path')
 const binding_path = binary.find(path.resolve(path.join(__dirname,'../package.json')));
 const ziti = require(binding_path);
-require('assert').notEqual(result,"");
+require('assert').notEqual(ziti.ziti_sdk_version(),"");
 
 console.log("using ziti version: " + ziti.ziti_sdk_version())
 
