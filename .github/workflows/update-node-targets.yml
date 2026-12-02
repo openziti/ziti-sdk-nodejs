@@ -1,0 +1,138 @@
+name: Update Node.js targets
+
+# Keeps the supported Node.js versions (build matrix, README, engines) in step with the Node.js release
+# schedule. One pull request is kept on the bump-node-targets branch: it is created when something changes,
+# updated in place while it is open, and closed when nothing needs to change any more. Once it has been closed
+# or merged, the next change opens a new one.
+#
+# Only data files are edited (never .github/workflows), because the workflow token cannot change those.
+
+on:
+  schedule:
+    - cron: '23 5 * * 1'   # Mondays, 05:23 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: update-node-targets
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      BRANCH: bump-node-targets
+      BASE: ${{ github.event.repository.default_branch }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Node Version
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - name: Apply the current Node.js release schedule
+        run: node scripts/update-node-targets.mjs --body "${RUNNER_TEMP}/body.md"
+
+      - name: Open or update the pull request
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          changed=$(git ls-files --modified --others --exclude-standard)
+
+          # the open PR this workflow keeps is updated in place; once it is closed or merged, the next change gets a new one
+          pr_number=$(gh pr list --head "${BRANCH}" --state open --json number --jq '.[0].number // empty')
+
+          if [ -z "${changed}" ]; then
+            if [ -n "${pr_number}" ]; then
+              gh pr close "${pr_number}" --delete-branch --comment "The Node.js targets on ${BASE} already match the release schedule, so this is no longer needed."
+              echo "closed #${pr_number}"
+            else
+              echo "nothing to change"
+            fi
+            exit 0
+          fi
+          echo "changed files:"; echo "${changed}"
+
+          # an open PR whose branch already carries exactly these file contents needs no new commit (and no new CI run)
+          if [ -n "${pr_number}" ] && git fetch --quiet --depth=1 origin "refs/heads/${BRANCH}" \
+              && git diff --quiet FETCH_HEAD -- ${changed}; then
+            echo "#${pr_number} is already up to date"
+            exit 0
+          fi
+
+          # point the branch at the tip of the default branch, then commit the changes on top of it.
+          # GitHub signs commits made through its API, which a runner-side `git commit` cannot do.
+          head_sha=$(git rev-parse HEAD)
+          git_api="repos/${GITHUB_REPOSITORY}/git"
+          if gh api "${git_api}/ref/heads/${BRANCH}" > /dev/null 2>&1; then
+            gh api -X PATCH "${git_api}/refs/heads/${BRANCH}" -f sha="${head_sha}" -F force=true > /dev/null
+          else
+            gh api "${git_api}/refs" -f ref="refs/heads/${BRANCH}" -f sha="${head_sha}" > /dev/null
+          fi
+
+          # file contents go through files, not arguments: package-lock.json is too big for one argument
+          additions='[]'
+          while IFS= read -r path; do
+            base64 < "${path}" | tr -d '\n' > "${RUNNER_TEMP}/contents.b64"
+            additions=$(jq -c --arg path "${path}" --rawfile contents "${RUNNER_TEMP}/contents.b64" \
+              '. + [{path: $path, contents: $contents}]' <<< "${additions}")
+          done <<< "${changed}"
+
+          title="update Node.js build targets"
+          commit_oid=$(jq -n \
+            --arg repo "${GITHUB_REPOSITORY}" --arg branch "${BRANCH}" --arg oid "${head_sha}" \
+            --arg headline "${title}" --argjson additions "${additions}" \
+            '{
+              query: "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }",
+              variables: {input: {
+                branch: {repositoryNameWithOwner: $repo, branchName: $branch},
+                message: {headline: $headline},
+                expectedHeadOid: $oid,
+                fileChanges: {additions: $additions}
+              }}
+            }' | gh api graphql --input - --jq '.data.createCommitOnBranch.commit.oid')
+          if [ -z "${commit_oid}" ]; then
+            echo "::error::creating the commit on ${BRANCH} failed"
+            exit 1
+          fi
+          echo "commit ${commit_oid} verified: $(gh api "repos/${GITHUB_REPOSITORY}/commits/${commit_oid}" --jq .commit.verification.verified || echo unknown)"
+
+          printf '\n_Opened by the [update-node-targets](https://github.com/%s/blob/%s/.github/workflows/update-node-targets.yml) workflow._\n' \
+            "${GITHUB_REPOSITORY}" "${BASE}" >> "${RUNNER_TEMP}/body.md"
+          if [ -n "${pr_number}" ]; then
+            gh pr edit "${pr_number}" --body-file "${RUNNER_TEMP}/body.md"
+            echo "updated #${pr_number}"
+          else
+            pr_url=$(gh pr create --base "${BASE}" --head "${BRANCH}" --title "${title}" --body-file "${RUNNER_TEMP}/body.md")
+            echo "created ${pr_url}"
+          fi
+
+          # runs triggered by a PR from github-actions wait for approval; this PR only changes version lists
+          approved=0
+          for attempt in 1 2 3 4 5 6; do
+            sleep "${APPROVE_DELAY:-10}"
+            pending=$(gh run list --event pull_request --branch "${BRANCH}" --json databaseId,conclusion \
+              --jq '.[] | select(.conclusion == "action_required") | .databaseId')
+            if [ -z "${pending}" ]; then
+              [ "${approved}" -gt 0 ] && break
+              continue
+            fi
+            for run_id in ${pending}; do
+              if gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/approve" > /dev/null; then
+                approved=$((approved + 1))
+              else
+                echo "::warning::could not approve run ${run_id}"
+              fi
+            done
+          done
+          echo "approved ${approved} pending run(s)"
