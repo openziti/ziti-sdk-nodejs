@@ -5,8 +5,8 @@ if (WIN32)
     # trick TLSUV to link against it
     add_library(libuv::uv SHARED IMPORTED)
     set_target_properties(libuv::uv PROPERTIES
-            IMPORTED_LOCATION ${CMAKE_JS_LIB}
-            IMPORTED_IMPLIB ${CMAKE_JS_LIB}
+            IMPORTED_LOCATION ${NODE_LIB}
+            IMPORTED_IMPLIB ${NODE_LIB}
     )
     set(TLSUV_LIBUV_LIB libuv::uv)
     set(TLSUV_TLSLIB openssl)

@@ -6,22 +6,9 @@
   },
   "configurePresets": [
     {
-      "name": "base-win64",
-      "hidden": false,
-      "inherits": [ "base" ],
-      "condition": {
-        "type": "equals",
-        "lhs": "${hostSystemName}",
-        "rhs": "Windows"
-      },
-      "cacheVariables": {
-        "VCPKG_TARGET_TRIPLET": "x64-windows-static"
-      }
-    },
-    {
-      "name": "base",
-      "hidden": false,
-      "generator": "Ninja",
+      "name": "common",
+      "hidden": true,
+      "binaryDir": "${sourceDir}/build",
       "cacheVariables": {
         "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
         "CMAKE_C_EXTENSIONS": "ON",
@@ -34,9 +21,30 @@
       }
     },
     {
+      "name": "base",
+      "hidden": false,
+      "inherits": [ "common" ],
+      "generator": "Ninja"
+    },
+    {
+      "name": "base-win64",
+      "hidden": false,
+      "inherits": [ "common" ],
+      "description": "No generator set: CMake picks the newest Visual Studio, no developer prompt needed. It is multi-config, so CMAKE_BUILD_TYPE is ignored and the config is chosen at build time (npm run build:make)",
+      "architecture": "x64",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "cacheVariables": {
+        "VCPKG_TARGET_TRIPLET": "x64-windows-static",
+        "CMAKE_MSVC_RUNTIME_LIBRARY": "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+      }
+    },
+    {
       "name": "ci",
       "hidden": true,
-      "binaryDir": "${sourceDir}/build",
       "inherits": [
         "base"
       ],
@@ -79,11 +87,15 @@
     },
     {
       "name": "ci-windows-x64",
-      "inherits": [ "ci", "base-win64"]
+      "inherits": [ "base-win64" ],
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
     },
     {
       "name": "ci-windows-arm64",
       "inherits": [ "ci-windows-x64" ],
+      "architecture": "ARM64",
       "cacheVariables": {
         "VCPKG_TARGET_TRIPLET": "arm64-windows-static-md"
       }

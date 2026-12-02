@@ -5,7 +5,7 @@
     {
       "name": "libuv",
       "platform": "!windows",
-      "$comment": "on windows we link against node binary and Cmake.js provides libuv headers"
+      "$comment": "on windows we link against node.lib, see cmake/node-dist.cmake"
     },
     "openssl",
     "zlib",
