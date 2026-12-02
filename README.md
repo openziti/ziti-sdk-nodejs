@@ -56,10 +56,11 @@ For more context on this SDK, you may be interested in this
 # Supported platforms
 
 The `@openziti/ziti-sdk-nodejs` module works with the following Node.js versions:
-- v20.x 
+<!-- node-versions:start -->
 - v22.x
 - v24.x
-- v25.x
+- v26.x
+<!-- node-versions:end -->
 
 The `@openziti/ziti-sdk-nodejs` module works with the following architectures:
 - amd64
