@@ -160,7 +160,7 @@ jobs:
           - { os: ubuntu-22.04,   target: "linux", arch: "arm64" }
           - { os: macos-15-intel, target: "macos", arch: "x64" }
           - { os: macos-15,       target: "macos", arch: "arm64" }
-        node_ver: [ 20, 22, 24, 25 ]
+        node_ver: [ 22, 24, 26 ]
       fail-fast: false
 
     steps:
@@ -260,10 +260,7 @@ jobs:
 
     - name: Run tests
       # run tests on matching arch
-      # skip tests on Windows and node20: test globbing does not work there
-      if: |
-        matrix.config.arch == runner.arch && 
-        (matrix.node_ver != '20' || matrix.config.target != 'windows')
+      if: matrix.config.arch == runner.arch
       shell: bash
       run: npm test
 
