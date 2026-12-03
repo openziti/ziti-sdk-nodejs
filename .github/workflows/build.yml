@@ -71,6 +71,7 @@ jobs:
       matrix:
         config:
           - { os: windows-latest, target: "windows", arch: "x64" }
+          - { os: windows-latest, target: "windows", arch: "arm64" }
           - { os: ubuntu-22.04,   target: "linux", arch: "x64" }
           - { os: ubuntu-22.04,   target: "linux", arch: "arm64" }
           - { os: macos-15-intel, target: "macos", arch: "x64" }
@@ -202,9 +203,12 @@ jobs:
     strategy:
       matrix:
         config:
-          # linux/arm64 is cross-built on an x64 runner, so it can't run here
+          # the arm64 addons are cross-built on x64 runners and tested on native arm runners
+          # (ubuntu-22.04-arm has the glibc the linux addons are built against)
           - { os: windows-latest, target: "windows", arch: "x64" }
+          - { os: windows-11-arm, target: "windows", arch: "arm64" }
           - { os: ubuntu-22.04,   target: "linux", arch: "x64" }
+          - { os: ubuntu-22.04-arm, target: "linux", arch: "arm64" }
           - { os: macos-15-intel, target: "macos", arch: "x64" }
           - { os: macos-15,       target: "macos", arch: "arm64" }
         node_ver: ${{ fromJSON(needs.node-targets.outputs.versions) }}

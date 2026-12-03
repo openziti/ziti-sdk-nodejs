@@ -88,7 +88,14 @@ int addr2line(char const * const program_name, void const * const addr)
     frame.AddrStack.Mode        = AddrModeFlat;
     frame.AddrFrame.Offset      = context->Rsp;
     frame.AddrFrame.Mode        = AddrModeFlat;
-
+#elif _M_ARM64
+    machType = IMAGE_FILE_MACHINE_ARM64;
+    frame.AddrPC.Offset         = context->Pc;
+    frame.AddrPC.Mode           = AddrModeFlat;
+    frame.AddrStack.Offset      = context->Sp;
+    frame.AddrStack.Mode        = AddrModeFlat;
+    frame.AddrFrame.Offset      = context->Fp;
+    frame.AddrFrame.Mode        = AddrModeFlat;
 #else
 #error "platform is not supported"
 #endif
@@ -190,6 +197,8 @@ int addr2line(char const * const program_name, void const * const addr)
         addr2line(icky_global_program_name, (void*)ExceptionInfo->ContextRecord->Eip);
 #elif _M_X64
         addr2line(icky_global_program_name, (void*)ExceptionInfo->ContextRecord->Rip);
+#elif _M_ARM64
+        addr2line(icky_global_program_name, (void*)ExceptionInfo->ContextRecord->Pc);
 #else
 #warning "not implemented"
 #endif

@@ -1,4 +1,5 @@
-# Fetch node.lib and the Node headers for the Node that runs the build.
+# Fetch the Node headers of the Node that runs the build and the node.lib of the
+# architecture being built, which differs when cross-compiling (see node_dist_lib_url).
 #
 # Needed on Windows only. The SDK runs on Node's own libuv loop, so libuv symbols
 # have to resolve to node.exe. The Node-API import library generated from
@@ -9,6 +10,39 @@
 #
 # sets NODE_DIST_INCLUDE_DIR (headers, contains node_api.h and uv.h) and NODE_LIB.
 # Both downloads are verified against the SHASUMS256.txt published next to them.
+
+# node_dist_lib_url(<out_var> <lib_url> <arch_id>)
+#
+# <lib_url> is the node.lib URL of the Node that runs the build, so it is for that
+# Node's architecture. The addon needs the node.lib of the architecture it is built
+# for, which differs when cross-compiling (arm64 on an x64 runner). Sets <out_var> to
+# <lib_url> with its win-<arch> segment swapped for the one <arch_id> names, a
+# CMAKE_C_COMPILER_ARCHITECTURE_ID value (MSVC: x64, ARM64, X86; MinGW, which CMake
+# 4.1 started to report: x86_64, aarch64, i686). An empty <arch_id> (a compiler that
+# reports none, e.g. MinGW on an older CMake) keeps <lib_url> as it is. Anything else
+# fails the configure: linking the wrong architecture's node.lib must not be silent.
+function(node_dist_lib_url out_var lib_url arch_id)
+    if (arch_id STREQUAL "")
+        set(${out_var} "${lib_url}" PARENT_SCOPE)
+        return()
+    endif ()
+    if (arch_id STREQUAL "x64" OR arch_id STREQUAL "x86_64")
+        set(dist_arch x64)
+    elseif (arch_id STREQUAL "ARM64" OR arch_id STREQUAL "aarch64")
+        set(dist_arch arm64)
+    elseif (arch_id STREQUAL "X86" OR arch_id STREQUAL "i686")
+        set(dist_arch x86)
+    else ()
+        message(FATAL_ERROR "no node.lib for target architecture '${arch_id}' "
+                "(expected x64, ARM64, X86, or MinGW's x86_64, aarch64, i686)")
+    endif ()
+    set(lib_re "/win-[a-z0-9]+/node\\.lib$")
+    if (NOT lib_url MATCHES "${lib_re}")
+        message(FATAL_ERROR "cannot pick the ${dist_arch} node.lib: '${lib_url}' does not end in /win-<arch>/node.lib")
+    endif ()
+    string(REGEX REPLACE "${lib_re}" "/win-${dist_arch}/node.lib" lib_url "${lib_url}")
+    set(${out_var} "${lib_url}" PARENT_SCOPE)
+endfunction()
 
 # download <url> to <dest> unless it is already there, checking the sha256 that
 # <shasums> (the content of SHASUMS256.txt for <base_url>) lists for it
