@@ -3,7 +3,7 @@
 //
 // A major line is supported from its start date through its end-of-life date, taken from
 // https://github.com/nodejs/Release/blob/main/schedule.json. The result is written to:
-//   .github/node-versions.json   the build matrix (read by .github/workflows/build.yml)
+//   .github/node-versions.json   the versions to test on, the oldest also builds the addon (read by .github/workflows/build.yml)
 //   README.md                    the list between the node-versions markers
 //   package.json                 engines.node, set to the oldest supported line
 //   package-lock.json            the same engines.node, in the root package entry
@@ -50,7 +50,7 @@ export function supportedMajors(schedule, date) {
  */
 export function applyTargets(root, majors) {
   if (majors.length === 0) {
-    throw new Error('no supported Node.js versions: refusing to empty the build matrix');
+    throw new Error('no supported Node.js versions: refusing to empty the test matrix');
   }
   const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
   const oldest = majors[0];
@@ -126,7 +126,7 @@ export function describeChange(before, after) {
   ];
   if (added.length) lines.push(`- Added: ${names(added)}`);
   if (dropped.length) lines.push(`- Dropped: ${names(dropped)}`);
-  lines.push(`- Build matrix: ${after.join(', ')}`);
+  lines.push(`- Test matrix: ${after.join(', ')}`);
   lines.push(`- \`engines.node\` in \`package.json\` and \`package-lock.json\`: \`>=${after[0]}.0.0\``);
   return `${lines.join('\n')}\n`;
 }

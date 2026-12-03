@@ -1,6 +1,6 @@
 name: Update Node.js targets
 
-# Keeps the supported Node.js versions (build matrix, README, engines) in step with the Node.js release
+# Keeps the supported Node.js versions (test matrix, README, engines) in step with the Node.js release
 # schedule. One pull request is kept on the bump-node-targets branch: it is created when something changes,
 # updated in place while it is open, and closed when nothing needs to change any more. Once it has been closed
 # or merged, the next change opens a new one.
