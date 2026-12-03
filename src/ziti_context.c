@@ -809,9 +809,10 @@ static napi_value load_ztx_external_auth(napi_env env, napi_callback_info info) 
     }
     ZITI_NODEJS_LOG(DEBUG, "controller_url: %s", addon_data->controller_url);
 
-    // Create TLS context - use empty string to skip default CA bundle
-    // We'll verify certs manually since we're bootstrapping trust
-    addon_data->tls = default_tls_context("", 0);
+    // Create TLS context. It trusts the system CA store, but the verify callback set below
+    // replaces validation against any CA bundle: we verify certs manually since we're
+    // bootstrapping trust
+    addon_data->tls = default_tls_context();
     if (addon_data->tls == NULL) {
         ZITI_NODEJS_LOG(ERROR, "failed to create TLS context");
         free(controller_host);
