@@ -24,6 +24,25 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # the Node.js versions to build for live in .github/node-versions.json,
+  # which the update-node-targets workflow keeps current
+  node-targets:
+    name: Node.js targets
+    runs-on: ubuntu-latest
+    outputs:
+      versions: ${{ steps.read.outputs.versions }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: .github/node-versions.json
+          sparse-checkout-cone-mode: false
+
+      - name: Read versions
+        id: read
+        shell: bash
+        run: echo "versions=$(jq -c .versions .github/node-versions.json)" >> "$GITHUB_OUTPUT"
+
   build-deps:
     name: Build Dependencies
     runs-on: ${{ matrix.config.os }}
@@ -119,11 +138,10 @@ jobs:
         shell: bash
         run: |
           echo $PWD
-          npm install --dev cmake-js
-          npm run build:configure -- --target_arch=${{ matrix.config.arch }}
+          npm install --ignore-scripts
+          npm run build:configure
         env:
           PRESET: ci-${{ matrix.config.target }}-${{ matrix.config.arch }}
-          TARGET_ARCH: ${{ matrix.config.arch }}
 
       - name: cache dependencies
         uses: actions/cache/save@v6
@@ -138,6 +156,7 @@ jobs:
     name: Build for Node-${{ matrix.node_ver }} ${{ matrix.config.target }}/${{ matrix.config.arch }}
     runs-on: ${{ matrix.config.os }}
     needs:
+     - node-targets
      - build-deps
     #    container: ${{ matrix.config.container }}
     permissions:
@@ -160,7 +179,7 @@ jobs:
           - { os: ubuntu-22.04,   target: "linux", arch: "arm64" }
           - { os: macos-15-intel, target: "macos", arch: "x64" }
           - { os: macos-15,       target: "macos", arch: "arm64" }
-        node_ver: [ 20, 22, 24, 25 ]
+        node_ver: ${{ fromJSON(needs.node-targets.outputs.versions) }}
       fail-fast: false
 
     steps:
@@ -242,7 +261,6 @@ jobs:
         npm run build:package -- --target_arch=${{ matrix.config.arch }}
       env:
         PRESET: ci-${{ matrix.config.target }}-${{ matrix.config.arch }}
-        TARGET_ARCH: ${{ matrix.config.arch }}
         BUILD_DATE: ${{ steps.date.outputs.date }}
 
     - name: show build result
@@ -260,10 +278,7 @@ jobs:
 
     - name: Run tests
       # run tests on matching arch
-      # skip tests on Windows and node20: test globbing does not work there
-      if: |
-        matrix.config.arch == runner.arch && 
-        (matrix.node_ver != '20' || matrix.config.target != 'windows')
+      if: matrix.config.arch == runner.arch
       shell: bash
       run: npm test
 

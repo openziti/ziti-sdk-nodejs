@@ -24,7 +24,6 @@ limitations under the License.
 #include <tlsuv/http.h>
 #include <tlsuv/websocket.h>
 
-#include <node_version.h>
 #define NAPI_EXPERIMENTAL
 #include <node_api.h>
 
@@ -70,14 +69,6 @@ static char* strndup(char* p, size_t len) {
 #else
 # define UV_EXTERN /* nothing */
 #endif
-
-#  ifdef NODE_MAJOR_VERSION
-#    if NODE_MAJOR_VERSION == 11
-UV_EXTERN int uv_gettimeofday(uv_timeval_t* tv);
-#    else
-UV_EXTERN int uv_gettimeofday(uv_timeval64_t* tv);
-#    endif
-#  endif
 
 
 
