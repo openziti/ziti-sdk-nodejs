@@ -41,6 +41,8 @@ if (WIN32)
     node_eval(node_version "process.version")
     node_eval(node_headers_url "process.release.headersUrl")
     node_eval(node_lib_url "process.release.libUrl")
+    # node.lib of the architecture being built, not of the Node that runs the build
+    node_dist_lib_url(node_lib_url "${node_lib_url}" "${CMAKE_C_COMPILER_ARCHITECTURE_ID}")
     node_dist_fetch(${node_version} ${node_headers_url} ${node_lib_url})
     set(NODE_INCLUDE_DIRS ${NODE_DIST_INCLUDE_DIR} ${NODE_ADDON_API_DIR})
 else ()

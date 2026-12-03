@@ -97,7 +97,7 @@
       "inherits": [ "ci-windows-x64" ],
       "architecture": "ARM64",
       "cacheVariables": {
-        "VCPKG_TARGET_TRIPLET": "arm64-windows-static-md"
+        "VCPKG_TARGET_TRIPLET": "arm64-windows-static"
       }
     }
   ]
