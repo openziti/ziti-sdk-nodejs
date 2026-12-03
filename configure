@@ -5,11 +5,6 @@ case `uname` in
 esac
 
 preset=${PRESET:-base}
-if [ -z ${TARGET_ARCH+x} ]; then
-  arch_arg=
-else
-  arch_arg=-a ${TARGET_ARCH}
-fi
 
-${basedir}/node_modules/.bin/cmake-js configure ${arch_arg} -- --preset=${preset}
-# ${basedir}/node_modules/.bin/cmake-js configure ${arch_arg} -- --preset=${preset} -DZITI_SDK_DIR=/Users/curt/Repos/nf/github/ziti-sdk-c
+# extra arguments go to cmake, e.g. ./configure -DZITI_SDK_DIR=../c
+cmake -S ${basedir} --preset=${preset} "$@"
