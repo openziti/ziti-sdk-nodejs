@@ -187,7 +187,6 @@ struct HttpsAddonData {
   napi_threadsafe_function tsfn_on_req;
   napi_threadsafe_function tsfn_on_resp;
   napi_threadsafe_function tsfn_on_resp_body;
-  napi_threadsafe_function tsfn_on_req_body;
   HttpsRespItem* item;
   HttpsReq* httpsReq;
   uv_work_t uv_req;

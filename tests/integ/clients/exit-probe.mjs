@@ -30,6 +30,30 @@ function dial(name) {
     });
 }
 
+/**
+ * ziti.httpRequest as a promise of the response: resolves once the body is complete, or at once when the
+ * request failed (a negative code; no body follows then)
+ */
+function request(method, path, headers, body) {
+    return new Promise((resolve) => {
+        let response;
+        ziti.httpRequest(service, undefined, method, path, headers,
+            ({ req }) => {
+                if (body !== undefined) {
+                    ziti.httpRequestData(req, Buffer.from(body), () => {});
+                    ziti.httpRequestEnd(req);
+                }
+            },
+            (resp) => {
+                response = resp;
+                if (resp.code < 0) resolve(resp);
+            },
+            (data) => {
+                if (data.body === undefined || data.len < 0) resolve(response);
+            });
+    });
+}
+
 const scenarios = {
     "service-available": async () => {
         await new Promise((resolve) => ziti.serviceAvailable(service, resolve));
@@ -56,6 +80,33 @@ const scenarios = {
     "dial-fails": async () => {
         ziti.dial(service, false, () => {}, () => {});
         await sleep(3000);
+    },
+    "http-get": async () => {
+        await request("GET", "/", []);
+    },
+    // the request body goes through ziti.httpRequestData, which has a callback of its own
+    "http-post": async () => {
+        await request("POST", "/echo", ["Content-Type: text/plain"], "hello over ziti");
+    },
+    // only POST, PUT, PATCH and DELETE have a request body: the SDK rejects a chunk for a GET, and then never
+    // reports that write itself. The request is answered all the same.
+    "http-write-rejected": async () => {
+        let rejected, bodyEnded;
+        const both = Promise.all([
+            new Promise((resolve) => { rejected = resolve; }),
+            new Promise((resolve) => { bodyEnded = resolve; }),
+        ]);
+        ziti.httpRequest(service, undefined, "GET", "/", [],
+            ({ req }) => ziti.httpRequestData(req, Buffer.from("not allowed"), ({ status }) => rejected(status)),
+            () => {},
+            (data) => { if (data.body === undefined || data.len < 0) bodyEnded(); });
+        const [status] = await both;
+        if (!(status < 0)) throw new Error(`expected the write to be rejected, got ${status}`);
+    },
+    // nothing is bound to the service: the response is an error, and no body follows it
+    "http-fails": async () => {
+        const resp = await request("GET", "/", []);
+        if (!(resp.code < 0)) throw new Error(`expected a failed request, got ${resp.code}`);
     },
 };
 

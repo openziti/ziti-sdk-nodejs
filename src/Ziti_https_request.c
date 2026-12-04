@@ -253,6 +253,18 @@ void track_service_to_hostname(const char* service_name, char* hostname, int por
 
 
 /**
+ * A tsfn keeps the process alive until it is released; the calls that are still queued are delivered first.
+ * Releasing a request's tsfns does not free its HttpsAddonData: JavaScript holds the request handle, which
+ * points into it, and httpRequestData / httpRequestEnd use that handle after the response has started.
+ */
+static void release_tsfn(napi_threadsafe_function* tsfn) {
+  if (*tsfn != NULL) {
+    napi_release_threadsafe_function(*tsfn, napi_tsfn_release);
+    *tsfn = NULL;
+  }
+}
+
+/**
  * Helper function to free HttpsAddonData and release associated resources.
  * Call this when the HTTP request is complete (EOF received or error occurred).
  */
@@ -264,18 +276,9 @@ static void free_https_addon_data(HttpsAddonData* addon_data) {
   ZITI_NODEJS_LOG(DEBUG, "freeing HttpsAddonData: %p", addon_data);
 
   // Release threadsafe functions
-  if (addon_data->tsfn_on_req != NULL) {
-    napi_release_threadsafe_function(addon_data->tsfn_on_req, napi_tsfn_release);
-  }
-  if (addon_data->tsfn_on_resp != NULL) {
-    napi_release_threadsafe_function(addon_data->tsfn_on_resp, napi_tsfn_release);
-  }
-  if (addon_data->tsfn_on_resp_body != NULL) {
-    napi_release_threadsafe_function(addon_data->tsfn_on_resp_body, napi_tsfn_release);
-  }
-  if (addon_data->tsfn_on_req_body != NULL) {
-    napi_release_threadsafe_function(addon_data->tsfn_on_req_body, napi_tsfn_release);
-  }
+  release_tsfn(&addon_data->tsfn_on_req);
+  release_tsfn(&addon_data->tsfn_on_resp);
+  release_tsfn(&addon_data->tsfn_on_resp_body);
 
   // Free allocated strings
   if (addon_data->service != NULL) {
@@ -450,12 +453,23 @@ void on_resp_body(tlsuv_http_req_t *req, char *body, ssize_t len) {
   // Initiate the call into the JavaScript callback.
   // IMPORTANT: Do this BEFORE releasing the client back to the pool to avoid use-after-free
   // if another thread grabs the client and overwrites addon_data fields.
-  int rc = napi_call_threadsafe_function(
-      addon_data->tsfn_on_resp_body,
-      item,
-      napi_tsfn_blocking);
-  if (rc != napi_ok) {
-    napi_throw_error(addon_data->env, "EINVAL", "failure to invoke JS callback");
+  if (addon_data->tsfn_on_resp_body != NULL) {
+    int rc = napi_call_threadsafe_function(
+        addon_data->tsfn_on_resp_body,
+        item,
+        napi_tsfn_blocking);
+    if (rc != napi_ok) {
+      napi_throw_error(addon_data->env, "EINVAL", "failure to invoke JS callback");
+    }
+  } else {
+    // already released: nothing is left to deliver this to
+    free((void*)item->body);
+    free(item);
+  }
+
+  // The body ends with (NULL, UV_EOF), or (NULL, error): nothing follows, so the callback is done
+  if (NULL == body && len < 0) {
+    release_tsfn(&addon_data->tsfn_on_resp_body);
   }
 
   // Handle response completion
@@ -723,6 +737,8 @@ void on_resp(tlsuv_http_resp_t *resp, void *data) {
     if (rc != napi_ok) {
       napi_throw_error(addon_data->env, "EINVAL", "failure to invoke JS callback");
     }
+    // the response is reported once
+    release_tsfn(&addon_data->tsfn_on_resp);
   }
 
   if (UV_EOF != resp->code && resp->code >= 0) {
@@ -731,6 +747,8 @@ void on_resp(tlsuv_http_resp_t *resp, void *data) {
     // Otherwise on_resp_body could fire later and double-post the semaphore
     resp->body_cb = on_resp_body;
   } else {
+    // Error case: body_cb won't be called, so nothing will use the body tsfn
+    release_tsfn(&addon_data->tsfn_on_resp_body);
     // TODO: Temporarily disabled to debug SEGV crash in link_write_cb
     // Error case: body_cb won't be called, so free addon_data now
     // free_https_addon_data(addon_data);
@@ -821,6 +839,10 @@ void on_client(uv_work_t* req, int status) {
 
   if (r == NULL) {
     ZITI_NODEJS_LOG(ERROR, "tlsuv_http_req returned NULL - request failed to initialize");
+    // no callback will ever come for this request
+    release_tsfn(&addon_data->tsfn_on_req);
+    release_tsfn(&addon_data->tsfn_on_resp);
+    release_tsfn(&addon_data->tsfn_on_resp_body);
     return;
   }
 
@@ -846,6 +868,8 @@ void on_client(uv_work_t* req, int status) {
     if (rc != napi_ok) {
       napi_throw_error(addon_data->env, "EINVAL", "failure to invoke JS callback");
     }
+    // on_req is called once, for the request that was just created
+    release_tsfn(&addon_data->tsfn_on_req);
   }
 }
 
