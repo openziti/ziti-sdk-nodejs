@@ -1,0 +1,3 @@
+# The shell scripts CI runs (.github/scripts) are run by Git Bash on the Windows runners, which fails on the CR of a
+# CRLF line ending; Git for Windows checks files out with CRLF unless told otherwise.
+*.sh text eol=lf
