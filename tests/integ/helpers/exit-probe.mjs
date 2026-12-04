@@ -51,7 +51,8 @@ export function runProbe(scenario, net, { service = net.service, on = {} } = {})
 }
 
 export function assertExitedByItself(result) {
-    assert.ok(result.done, `the scenario did not finish within ${SCENARIO_MS} ms\n${result.out}`);
+    assert.ok(result.done,
+        `the scenario did not finish within ${SCENARIO_MS} ms (the process ended with code ${result.code}, signal ${result.signal})\n${result.out}`);
     assert.strictEqual(result.signal, null,
         `the process was still running ${EXIT_MS} ms after the work was done (killed with ${result.signal})\n${result.out}`);
     assert.strictEqual(result.code, 0, result.out);

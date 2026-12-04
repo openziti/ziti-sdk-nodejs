@@ -32,6 +32,26 @@ test.suite("a process that used ziti.httpRequest exits by itself", () => {
         assertExitedByItself(await runProbe("http-write-rejected", await start(t)));
     });
 
+    test("after response bodies that were cut short, as often as there are clients", async (t) => {
+        assertExitedByItself(await runProbe("http-bodies-cut-short", await start(t)));
+    });
+
+    test("after a ziti.httpRequest that was rejected for its headers", async (t) => {
+        assertExitedByItself(await runProbe("http-bad-headers", await start(t, { serve: false })));
+    });
+
+    test("after a ziti.httpRequest with a header that has no value", async (t) => {
+        assertExitedByItself(await runProbe("http-header-without-colon", await start(t, { serve: false })));
+    });
+
+    test("after a ziti.httpRequest that was still waiting for its response", async (t) => {
+        assertExitedByItself(await runProbe("http-in-flight", await start(t)));
+    });
+
+    test("after a ziti.httpRequest whose body was still coming", async (t) => {
+        assertExitedByItself(await runProbe("http-body-in-flight", await start(t)));
+    });
+
     test("after a ziti.httpRequest that failed", async (t) => {
         assertExitedByItself(await runProbe("http-fails", await start(t, { serve: false })));
     });

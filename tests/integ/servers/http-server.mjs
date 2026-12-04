@@ -4,6 +4,9 @@
 //   GET  /       200 {"status":"OK"}
 //   GET  /empty  204, no body
 //   POST /echo   200, the request body back
+//   GET  /truncated  200 announcing 1000 bytes of body, sends 5, then closes the connection
+//   GET  /stalled    200 announcing 1000 bytes of body, sends 5, and leaves the connection open
+//   GET  /hang       never answered
 //   anything else: Express's own 404
 import express from "express";
 import ziti from "../../../ziti.js";
@@ -43,6 +46,21 @@ app.post("/echo", (req, res) => {
         res.type("text/plain").send(Buffer.concat(chunks));
     });
 });
+
+// the response ends short of its Content-Length: the client sees the connection die in the middle of the body.
+// The close comes a moment after the write so that the bytes are on their way first. ZitiSocket.destroy() does
+// nothing, so the Ziti connection is closed directly (res.socket.client is the handle ziti.listen gave us).
+app.get("/truncated", (req, res) => {
+    res.writeHead(200, { "Content-Length": 1000 });
+    res.write("hello");
+    setTimeout(() => ziti.close(res.socket.client), 50);
+});
+// the body starts and then stalls: the connection stays open
+app.get("/stalled", (req, res) => {
+    res.writeHead(200, { "Content-Length": 1000 });
+    res.write("hello");
+});
+app.get("/hang", () => {});
 
 // the first argument (a port) is ignored by the Ziti listener; the callback gets the bind result
 app.listen(0, (rc) => {

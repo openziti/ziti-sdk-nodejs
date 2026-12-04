@@ -32,7 +32,8 @@ function dial(name) {
 
 /**
  * ziti.httpRequest as a promise of the response: resolves once the body is complete, or at once when the
- * request failed (a negative code; no body follows then)
+ * request failed (a negative code; no body follows then). `end` is the length the last body callback reported:
+ * negative when the body ended, UV_EOF (-4095) when it was complete
  */
 function request(method, path, headers, body) {
     return new Promise((resolve) => {
@@ -49,9 +50,24 @@ function request(method, path, headers, body) {
                 if (resp.code < 0) resolve(resp);
             },
             (data) => {
-                if (data.body === undefined || data.len < 0) resolve(response);
+                if (data.body === undefined || data.len < 0) resolve({ ...response, end: data.len });
             });
     });
+}
+
+const UV_EOF = -4095;
+// the addon keeps this many HTTP clients per host and port; a request waits for one to be free
+const POOL_SIZE = 25;
+
+/** the promise of ziti.httpRequest rejects, and says so with an error that has a message */
+async function rejected(...args) {
+    try {
+        await ziti.httpRequest(service, undefined, "GET", "/", ...args);
+    } catch (err) {
+        if (!err.message) throw new Error(`rejected without a message: ${err}`);
+        return;
+    }
+    throw new Error(`expected the request to be rejected: ${JSON.stringify(args[0])}`);
 }
 
 const scenarios = {
@@ -102,6 +118,43 @@ const scenarios = {
             (data) => { if (data.body === undefined || data.len < 0) bodyEnded(); });
         const [status] = await both;
         if (!(status < 0)) throw new Error(`expected the write to be rejected, got ${status}`);
+    },
+    // the connection dies in the middle of the body, over and over: every request still has to get its client back,
+    // or the one after the last free client waits for ever
+    "http-bodies-cut-short": async () => {
+        for (let i = 0; i < POOL_SIZE; i++) {
+            const resp = await request("GET", "/truncated", []);
+            console.log(`request ${i}: code ${resp.code}, body ended with ${resp.end}`);
+            if (resp.code !== 200 || !(resp.end < 0) || resp.end === UV_EOF) {
+                throw new Error(`request ${i}: expected a body that ended in an error, got ${JSON.stringify(resp)}`);
+            }
+        }
+        const resp = await request("GET", "/", []);
+        if (resp.code !== 200 || resp.end !== UV_EOF) throw new Error(`expected a complete response, got ${JSON.stringify(resp)}`);
+    },
+    // a request that the addon refuses to start: the promise rejects, and nothing is left behind
+    "http-bad-headers": async () => {
+        await rejected([123], () => {}, () => {}, () => {}); // not a string
+        await rejected(undefined, () => {}, () => {}, () => {}); // not an array
+    },
+    // a header is "name: value"
+    "http-header-without-colon": async () => {
+        await rejected(["no-colon"], () => {}, () => {}, () => {});
+        await rejected(["empty-value:"], () => {}, () => {}, () => {});
+    },
+    // the request is on its way, no answer comes, and the context is shut down
+    "http-in-flight": async () => {
+        await new Promise((resolve) => {
+            ziti.httpRequest(service, undefined, "GET", "/hang", [], () => resolve(), () => {}, () => {});
+        });
+    },
+    // the response has started, the rest of the body does not come, and the context is shut down
+    "http-body-in-flight": async () => {
+        await new Promise((resolve) => {
+            ziti.httpRequest(service, undefined, "GET", "/stalled", [], () => {}, () => {}, (data) => {
+                if (data.body !== undefined) resolve();
+            });
+        });
     },
     // nothing is bound to the service: the response is an error, and no body follows it
     "http-fails": async () => {
