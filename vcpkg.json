@@ -2,11 +2,6 @@
   "name": "ziti",
   "version-semver": "1.0.0",
   "dependencies": [
-    {
-      "name": "libuv",
-      "platform": "!windows",
-      "$comment": "on windows we link against node.lib, see cmake/node-dist.cmake"
-    },
     "openssl",
     "zlib",
     "llhttp",

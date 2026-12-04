@@ -1,15 +1,24 @@
-# Fetch the Node headers of the Node that runs the build and the node.lib of the
-# architecture being built, which differs when cross-compiling (see node_dist_lib_url).
+# Fetch the Node headers of the Node that runs the build and, on Windows, the node.lib
+# of the architecture being built, which differs when cross-compiling (see
+# node_dist_lib_url).
 #
-# Needed on Windows only. The SDK runs on Node's own libuv loop, so libuv symbols
-# have to resolve to node.exe. The Node-API import library generated from
-# node-api-headers' .def only carries napi_* symbols, and node-api-headers has no
-# uv.h. node.lib has both. This is what cmake-js used to download.
+# The SDK runs on Node's own libuv loop, so libuv symbols have to resolve to node, and
+# node-api-headers has no uv.h. The libuv headers therefore come from the Node headers,
+# which makes them those of the Node that builds. CI builds on the oldest supported
+# Node, so using a libuv function that Node lacks fails the build, not the addon on a
+# Node 22 host.
 #
-#   node_dist_fetch(<version> <headers-url> <lib-url>)
+# Windows also needs node.lib: the Node-API import library generated from
+# node-api-headers' .def only carries napi_* symbols, and node.lib has both. This is
+# what cmake-js used to download. Elsewhere the undefined uv_* bind to the node
+# executable when the addon is loaded.
 #
-# sets NODE_DIST_INCLUDE_DIR (headers, contains node_api.h and uv.h) and NODE_LIB.
-# Both downloads are verified against the SHASUMS256.txt published next to them.
+#   node_dist_fetch(<version> <headers-url> [<lib-url>])
+#
+# sets NODE_DIST_INCLUDE_DIR (headers, contains node_api.h and uv.h), NODE_UV_INCLUDE_DIR
+# (only uv.h and uv/: the dir above also carries openssl and zlib headers, which must
+# not shadow the ones the SDK is built with) and NODE_LIB when <lib-url> is given.
+# All downloads are verified against the SHASUMS256.txt published next to them.
 
 # node_dist_lib_url(<out_var> <lib_url> <arch_id>)
 #
@@ -64,7 +73,8 @@ function(node_dist_download url dest base_url shasums)
     endif ()
 endfunction()
 
-function(node_dist_fetch version headers_url lib_url)
+function(node_dist_fetch version headers_url)
+    set(lib_url ${ARGV2})
     set(dist_dir ${CMAKE_BINARY_DIR}/node-dist/${version})
     file(MAKE_DIRECTORY ${dist_dir})
 
@@ -81,7 +91,9 @@ function(node_dist_fetch version headers_url lib_url)
     endif ()
     file(READ ${shasums_file} shasums)
 
-    node_dist_download(${lib_url} ${dist_dir}/node.lib ${base_url} "${shasums}")
+    if (lib_url)
+        node_dist_download(${lib_url} ${dist_dir}/node.lib ${base_url} "${shasums}")
+    endif ()
 
     set(headers_tgz ${dist_dir}/node-${version}-headers.tar.gz)
     set(include_dir ${dist_dir}/node-${version}/include/node)
@@ -93,6 +105,14 @@ function(node_dist_fetch version headers_url lib_url)
         message(FATAL_ERROR "${include_dir}/uv.h not found after unpacking ${headers_tgz}")
     endif ()
 
+    set(uv_include_dir ${dist_dir}/uv-include)
+    if (NOT EXISTS ${uv_include_dir}/uv.h)
+        file(COPY ${include_dir}/uv.h ${include_dir}/uv DESTINATION ${uv_include_dir})
+    endif ()
+
     set(NODE_DIST_INCLUDE_DIR ${include_dir} PARENT_SCOPE)
-    set(NODE_LIB ${dist_dir}/node.lib PARENT_SCOPE)
+    set(NODE_UV_INCLUDE_DIR ${uv_include_dir} PARENT_SCOPE)
+    if (lib_url)
+        set(NODE_LIB ${dist_dir}/node.lib PARENT_SCOPE)
+    endif ()
 endfunction()
