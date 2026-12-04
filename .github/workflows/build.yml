@@ -124,6 +124,13 @@ jobs:
       shell: bash
       run: brew install autoconf autoconf-archive automake pkg-config libtool
 
+    - name: Linux tools
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt update -y
+        sudo apt install -y autoconf autoconf-archive automake libtool
+
     - name: Setup PkgConfig (Windows)
       if: matrix.config.target == 'windows'
       run: |

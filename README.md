@@ -236,9 +236,19 @@ export VCPKG_ROOT=`pwd`/vcpkg
 brew install cmake
 brew install ninja
 brew install pkg-config
+brew install autoconf autoconf-archive automake libtool
 git clone https://github.com/openziti/ziti-sdk-nodejs.git
 cd ziti-sdk-nodejs
 npm run build
+```
+
+# Building from source on Linux
+
+The same steps as on MacOS, with the build tools from the package manager. vcpkg builds libsodium with autotools,
+so those are needed too (Debian/Ubuntu):
+
+``` js
+sudo apt install -y build-essential cmake ninja-build pkg-config autoconf autoconf-archive automake libtool
 ```
 
 # Tests
