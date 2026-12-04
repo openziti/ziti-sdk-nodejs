@@ -240,6 +240,93 @@ jobs:
       shell: bash
       run: npm test
 
+  # Integration tests: tests/integ/run.mjs starts a throwaway `ziti edge quickstart` and runs the tests against it.
+  # Linux x64 only: the other platforms are covered by the unit tests above, and the quickstart needs the ziti CLI.
+  # Not a prerequisite of publish (yet): the job has not run in CI before.
+  # Every Node runs against the latest release of each ziti LTS line.
+  integ:
+    name: Integration tests on Node-${{ matrix.node_ver }} with ziti ${{ matrix.ziti_ver }}
+    runs-on: ubuntu-22.04
+    needs:
+      - node-targets
+      - build
+    permissions:
+      contents: read
+      checks: write # for the junit report
+
+    strategy:
+      matrix:
+        node_ver: ${{ fromJSON(needs.node-targets.outputs.versions) }}
+        # what setup-cli resolves: the latest release of the active and of the maintenance LTS line
+        # (lts-versions.json in openziti/ziti)
+        ziti_ver: [ active-lts, maint-lts ]
+      fail-fast: false
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v7
+
+    - name: Node Version
+      uses: actions/setup-node@v7
+      with:
+        node-version: ${{ matrix.node_ver }}
+
+    - name: Download addon
+      uses: actions/download-artifact@v8
+      with:
+        name: ziti_nodejs_linux_x64
+        path: ./artifact
+
+    - name: Unpack addon
+      shell: bash
+      run: |
+        mkdir -p build
+        tar -xzf "$(find artifact -name 'ziti_sdk_nodejs*.tar.gz')" -C build
+        find build -type f
+
+    - name: Get ziti CLI
+      id: ziti
+      uses: openziti/ziti/setup-cli@main
+      with:
+        version: ${{ matrix.ziti_ver }}
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+    # --ignore-scripts: the addon is already unpacked, `npm ci` must not build or download one (the install script)
+    - name: Install dev dependencies
+      shell: bash
+      run: npm ci --ignore-scripts
+
+    # the runner leaves its quickstart home, logs included, in testdata/quickstart
+    - name: Run integration tests
+      shell: bash
+      run: npm run test:integ
+
+    - name: Upload test summary
+      if: ${{ !cancelled() }}
+      uses: mikepenz/action-junit-report@v6
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      with:
+        # one check per matrix entry (the default name is the same for all of them)
+        check_name: 'integ Node-${{ matrix.node_ver }} ziti-${{ matrix.ziti_ver }}'
+        # the version output is the release tag, it carries the v
+        job_summary_text: 'integration test results with ziti ${{ steps.ziti.outputs.version }} (${{ matrix.ziti_ver }}) on Node-${{ matrix.node_ver }}'
+        detailed_summary: 'true'
+        include_skipped: 'true'
+        check_retries: 'true'
+        group_suite: 'true'
+        report_paths: testdata/integ-results.xml
+
+    # the identities in the quickstart home hold private keys of a network that is gone by now; upload the logs only
+    - name: Upload logs
+      if: ${{ failure() }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: integ-logs-node-${{ matrix.node_ver }}-ziti-${{ matrix.ziti_ver }}
+        path: testdata/quickstart/**/*.log
+        if-no-files-found: ignore
+
   publish:
     name: Publish Release
     needs:
