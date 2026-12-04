@@ -25,6 +25,60 @@ typedef struct OnDataItem {
 
 } OnDataItem;
 
+
+// The connections that ziti_dial() made and that are not closed yet, linked through ConnAddonData.next.
+// JavaScript closes every connection it holds with ziti.close(), but only these carry a ConnAddonData (the
+// clients that a listener accepts carry its ListenAddonData), so this is how dial_close() tells them apart.
+// All of this runs on the loop thread.
+static ConnAddonData* dialed = NULL;
+
+static bool is_dialed(const ConnAddonData* addon_data) {
+  for (const ConnAddonData* p = dialed; p != NULL; p = p->next) {
+    if (p == addon_data) return true;
+  }
+  return false;
+}
+
+// A tsfn keeps the process alive until it is released. Releasing delivers the calls that are still queued first.
+static void release_conn_tsfns(ConnAddonData* addon_data) {
+  if (addon_data->tsfn_on_connect != NULL) {
+    napi_release_threadsafe_function(addon_data->tsfn_on_connect, napi_tsfn_release);
+    addon_data->tsfn_on_connect = NULL;
+  }
+  if (addon_data->tsfn_on_data != NULL) {
+    napi_release_threadsafe_function(addon_data->tsfn_on_data, napi_tsfn_release);
+    addon_data->tsfn_on_data = NULL;
+  }
+}
+
+/**
+ * Called by the SDK when a dialed connection is closed: nothing will use its ConnAddonData any more.
+ */
+static void on_dial_closed(ziti_connection conn) {
+  ConnAddonData* addon_data = (ConnAddonData*) ziti_conn_data(conn);
+
+  for (ConnAddonData** p = &dialed; *p != NULL; p = &(*p)->next) {
+    if (*p == addon_data) {
+      *p = addon_data->next;
+      break;
+    }
+  }
+  release_conn_tsfns(addon_data);
+  free(addon_data);
+}
+
+/**
+ * ziti_close() for a connection that JavaScript holds: when ziti_dial() made it, its tsfns are released and
+ * its ConnAddonData freed once the SDK has closed it.
+ */
+int dial_close(ziti_connection conn) {
+  if (conn == NULL) {
+    return ziti_close(conn, NULL);
+  }
+  return ziti_close(conn, is_dialed((ConnAddonData*) ziti_conn_data(conn)) ? on_dial_closed : NULL);
+}
+
+
 /**
  * This function is responsible for calling the JavaScript 'connect' callback function 
  * that was specified when the ziti_dial(...) was called from JavaScript.
@@ -154,12 +208,12 @@ long on_data(struct ziti_conn *conn, const unsigned char *buf, long len) {
       ZITI_NODEJS_LOG(DEBUG, "skipping ziti_close on ZITI_EOF due to isWebsocket=true");
       return 0;
     } else {
-      ziti_close(conn, NULL);
+      dial_close(conn);
       return 0;
     }
   }
   else if (len < 0) {
-    ziti_close(conn, NULL);
+    dial_close(conn);
     return 0;
   }
   else {
@@ -222,6 +276,15 @@ void on_connect(ziti_connection conn, int status) {
     if (nstatus != napi_ok) {
       ZITI_NODEJS_LOG(ERROR, "Unable to napi_call_threadsafe_function");
     }
+
+  // The connect callback is called once, so this tsfn has done its job.
+  napi_release_threadsafe_function(addon_data->tsfn_on_connect, napi_tsfn_release);
+  addon_data->tsfn_on_connect = NULL;
+
+  if (status != ZITI_OK) {
+    // JavaScript was told that the dial failed, so it has no handle to close the connection with
+    dial_close(conn);
+  }
 }
 
 
@@ -294,6 +357,8 @@ napi_value _ziti_dial(napi_env env, const napi_callback_info info) {
       &(addon_data->tsfn_on_connect));
   if (status != napi_ok) {
     napi_throw_error(env, NULL, "Unable to napi_create_threadsafe_function");
+    free(addon_data);
+    return NULL;
   }
 
   // Obtain ptr to JS 'data' callback function
@@ -326,6 +391,9 @@ napi_value _ziti_dial(napi_env env, const napi_callback_info info) {
       &(addon_data->tsfn_on_data));
   if (status != napi_ok) {
     napi_throw_error(env, NULL, "Unable to napi_create_threadsafe_function");
+    release_conn_tsfns(addon_data);
+    free(addon_data);
+    return NULL;
   }
   
   // Init a Ziti connection object, and attach our add-on data to it so we can 
@@ -335,14 +403,23 @@ napi_value _ziti_dial(napi_env env, const napi_callback_info info) {
   int rc = ziti_conn_init(ztx, &conn, addon_data);
   if (rc != ZITI_OK) {
     napi_throw_error(env, NULL, "failure in 'ziti_conn_init");
+    release_conn_tsfns(addon_data);
+    free(addon_data);
+    return NULL;
   }
 
+  // from here on dial_close() frees addon_data, once the SDK has closed the connection
+  addon_data->next = dialed;
+  dialed = addon_data;
 
   // Connect to the service
   ZITI_NODEJS_LOG(DEBUG, "calling ziti_dial: %p", ztx);
   rc = ziti_dial(conn, ServiceName, on_connect, on_data);
   if (rc != ZITI_OK) {
+    // on_connect will not be called
+    dial_close(conn);
     napi_throw_error(env, NULL, "failure in 'ziti_dial");
+    return NULL;
   }
   ZITI_NODEJS_LOG(DEBUG, "returned from ziti_dial: %p", ztx);
 

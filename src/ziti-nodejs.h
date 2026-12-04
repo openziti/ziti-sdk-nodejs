@@ -77,13 +77,14 @@ static char* strndup(char* p, size_t len) {
 /**
  * 
  */
-typedef struct {
+typedef struct ConnAddonData {
   bool isWebsocket;
   napi_async_work work;
   napi_threadsafe_function tsfn_on_connect;
   napi_threadsafe_function tsfn_on_data;
   napi_threadsafe_function tsfn_on_write;
   napi_threadsafe_function tsfn_on_service_available;
+  struct ConnAddonData *next; // ziti_dial.c: the dialed connections that are still open
 } ConnAddonData;
 
 /**
@@ -218,6 +219,8 @@ extern uv_mutex_t client_pool_lock;
 
 extern void expose_ziti_close(napi_env env, napi_value exports);
 extern void expose_ziti_dial(napi_env env, napi_value exports);
+// ziti_close() for a connection that JavaScript holds: also frees what ziti_dial() allocated for it
+extern int dial_close(ziti_connection conn);
 extern void expose_ziti_enroll(napi_env env, napi_value exports);
 extern void expose_ziti_sdk_version(napi_env env, napi_value exports);
 extern void expose_ziti_init(napi_env env, napi_value exports);
