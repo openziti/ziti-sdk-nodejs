@@ -10,14 +10,6 @@
     "stc",
     "protobuf-c"
   ],
-  "overrides": [
-    {
-      "name": "libsodium",
-      "version": "1.0.20",
-      "port-version": 3,
-      "$comment": "1.0.21 breaks on linux-arm64 so we're sticking with 1.0.20 until fix released and available in vcpkg"
-    }
-  ],
   "features": {
   },
   "builtin-baseline": "fc480a994707ac103861b3628c9fcd26b1cf8c81"
