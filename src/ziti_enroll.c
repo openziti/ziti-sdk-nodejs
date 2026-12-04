@@ -165,6 +165,10 @@ static napi_value z_enroll(napi_env env, const napi_callback_info info) {
 
   if (rc != ZITI_OK) {
     ZITI_NODEJS_LOG(ERROR, "ziti_enroll failed: %d/%s", rc, ziti_errorstr(rc));
+    // The SDK does not call on_ziti_enroll when ziti_enroll() fails right away, so nothing else
+    // will release the tsfn (it would keep the process alive) or free addon_data.
+    napi_release_threadsafe_function(addon_data->tsfn_on_enroll, napi_tsfn_release);
+    EnrollAddonData_drop(addon_data);
     napi_throw_error(env, NULL, ziti_errorstr(rc)); // does not return
     return NULL;
   }
