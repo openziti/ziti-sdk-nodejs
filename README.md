@@ -296,11 +296,8 @@ ZITI_INTEG_EXISTING=1 npm run test:integ
 A single test file, by hand, against that running quickstart:
 
 ``` sh
-ZITI_INTEG=1 node --test --test-force-exit tests/integ/dial-echo.test.mjs
+ZITI_INTEG=1 node --test tests/integ/dial-echo.test.mjs
 ```
-
-`--test-force-exit` is needed because the addon does not release some native handles yet (`ziti.dial`,
-`ziti.serviceAvailable` and a failing `ziti.enroll`), which keeps the process alive after the last test.
 
 | Variable | Meaning |
 |---|---|
