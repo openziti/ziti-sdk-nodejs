@@ -33,14 +33,13 @@ test("SDK I/O on node's libuv loop does not crash", () => {
         const jwtPath = join(dir, "loop-test.jwt");
         writeFileSync(jwtPath, jwt);
 
-        // process.exit: a failed enroll leaves its threadsafe function behind, which keeps node alive.
         // Not named `ziti`: -e runs in global scope, where a const would clash with the implicit
         // global that lib/ziti.js assigns.
         const child = `
             const sdk = require(process.argv[1]);
             sdk.enroll(process.argv[2]).then(
-                () => { console.log("enrolled"); process.exit(0); },
-                (e) => { console.log("rejected: " + (e && e.message || e)); process.exit(0); });
+                () => console.log("enrolled"),
+                (e) => console.log("rejected: " + (e && e.message || e)));
         `;
         const r = spawnSync(process.execPath, ["-e", child, zitiJs, jwtPath],
             { encoding: "utf8", timeout: 20000 });

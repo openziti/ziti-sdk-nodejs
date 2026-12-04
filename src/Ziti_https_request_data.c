@@ -17,6 +17,19 @@ limitations under the License.
 #include "ziti-nodejs.h"
 #include <ziti/ziti_src.h>
 
+/**
+ * What ziti.httpRequestData allocates for one write: this header, immediately followed by the bytes to send.
+ * The SDK hands the bytes pointer back to on_req_body, which finds the header from it. Every write has a
+ * callback of its own, so the threadsafe function belongs to the write, not to the request: a request's
+ * next write would overwrite a slot in HttpsAddonData while the earlier write may not have been reported yet.
+ */
+typedef struct ReqBodyChunkHeader {
+  napi_threadsafe_function tsfn_on_req_body;
+} ReqBodyChunkHeader;
+
+#define REQ_BODY_CHUNK_DATA(header) ((char*)(header) + sizeof(ReqBodyChunkHeader))
+#define REQ_BODY_CHUNK_HEADER(data) ((ReqBodyChunkHeader*)((char*)(data) - sizeof(ReqBodyChunkHeader)))
+
 
 /**
  * This function is responsible for calling the JavaScript on_resp_data callback function 
@@ -115,14 +128,11 @@ extern struct ListMap* HttpsClientListMap;
 extern struct ListMap* getInnerListMapValueForKey(struct ListMap* collection, char* key);
 
 /**
- *
+ * Tells JavaScript how a write ended, and releases the write's callback: it is called once per write.
+ * The chunk itself stays allocated (see CallJs_on_req_body).
  */
-void on_req_body(tlsuv_http_req_t *req, char *body, ssize_t status) {
-
-  ZITI_NODEJS_LOG(DEBUG, "status: %zd, body: %p", status, body);
-
-  HttpsAddonData* addon_data = (HttpsAddonData*) req->data;
-  ZITI_NODEJS_LOG(DEBUG, "addon_data is: %p", addon_data);
+static void report_req_body(HttpsAddonData* addon_data, tlsuv_http_req_t *req, char *body, ssize_t status) {
+  ReqBodyChunkHeader* header = REQ_BODY_CHUNK_HEADER(body);
 
   HttpsReqBodyItem* item = calloc(1, sizeof(*item));
   ZITI_NODEJS_LOG(DEBUG, "new HttpsReqBodyItem is: %p", item);
@@ -133,6 +143,32 @@ void on_req_body(tlsuv_http_req_t *req, char *body, ssize_t status) {
   item->req = req;
   item->body = (void*)body;
   item->status = status;
+
+  ZITI_NODEJS_LOG(DEBUG, "calling tsfn_on_req_body: %p", header->tsfn_on_req_body);
+
+  // Initiate the call into the JavaScript callback.
+  int rc = napi_call_threadsafe_function(
+      header->tsfn_on_req_body,
+      item,
+      napi_tsfn_blocking);
+  if (rc != napi_ok) {
+    napi_throw_error(addon_data->env, "EINVAL", "failure to invoke JS callback");
+  }
+
+  napi_release_threadsafe_function(header->tsfn_on_req_body, napi_tsfn_release);
+  header->tsfn_on_req_body = NULL;
+}
+
+/**
+ * The SDK calls this once for every tlsuv_http_req_data that returned 0, with the chunk it was given,
+ * whether the write succeeded or not.
+ */
+void on_req_body(tlsuv_http_req_t *req, char *body, ssize_t status) {
+
+  ZITI_NODEJS_LOG(DEBUG, "status: %zd, body: %p", status, body);
+
+  HttpsAddonData* addon_data = (HttpsAddonData*) req->data;
+  ZITI_NODEJS_LOG(DEBUG, "addon_data is: %p", addon_data);
 
   // Decrement pending write count - the write operation is complete
   HttpsReq* httpsReq = addon_data->httpsReq;
@@ -157,16 +193,7 @@ void on_req_body(tlsuv_http_req_t *req, char *body, ssize_t status) {
     }
   }
 
-  ZITI_NODEJS_LOG(DEBUG, "calling tsfn_on_req_body: %p", addon_data->tsfn_on_req_body);
-
-  // Initiate the call into the JavaScript callback.
-  int rc = napi_call_threadsafe_function(
-      addon_data->tsfn_on_req_body,
-      item,
-      napi_tsfn_blocking);
-  if (rc != napi_ok) {
-    napi_throw_error(addon_data->env, "EINVAL", "failure to invoke JS callback");
-  }
+  report_req_body(addon_data, req, body, status);
 }
 
 
@@ -233,16 +260,17 @@ napi_value _Ziti_http_request_data(napi_env env, const napi_callback_info info) 
   ZITI_NODEJS_LOG(DEBUG, "bufferLength: %zd", bufferLength);
 
   // Since the underlying Buffer's lifetime is not guaranteed if it's managed by the VM, we will copy the chunk into our heap
-  void* chunk = calloc(1, bufferLength + 1);
+  ReqBodyChunkHeader* header = calloc(1, sizeof(ReqBodyChunkHeader) + bufferLength + 1);
+  char* chunk = REQ_BODY_CHUNK_DATA(header);
   memcpy(chunk, buffer, bufferLength);
 
   // Track the chunk so it can be freed when the request completes
   // (we can't free it in on_req_body because the C SDK may still be processing it)
   if (addon_data->pending_chunk_count < MAX_PENDING_CHUNKS) {
-    addon_data->pending_chunks[addon_data->pending_chunk_count++] = chunk;
-    ZITI_NODEJS_LOG(DEBUG, "tracked chunk %p at index %d", chunk, addon_data->pending_chunk_count - 1);
+    addon_data->pending_chunks[addon_data->pending_chunk_count++] = header;
+    ZITI_NODEJS_LOG(DEBUG, "tracked chunk %p at index %d", header, addon_data->pending_chunk_count - 1);
   } else {
-    ZITI_NODEJS_LOG(ERROR, "too many pending chunks, chunk %p will be leaked", chunk);
+    ZITI_NODEJS_LOG(ERROR, "too many pending chunks, chunk %p will be leaked", header);
   }
 
   // Obtain ptr to JS 'on_write' callback function
@@ -259,8 +287,8 @@ napi_value _Ziti_http_request_data(napi_env env, const napi_callback_info info) 
     napi_throw_error(env, NULL, "Failed to napi_create_string_utf8");
   }
 
-  // Convert the callback retrieved from JavaScript into a thread-safe function (tsfn) 
-  // which we can call from a worker thread.
+  // Convert the callback retrieved from JavaScript into a thread-safe function (tsfn)
+  // which we can call from a worker thread. It belongs to this write, and is released once it is reported.
   rc = napi_create_threadsafe_function(
       env,
       js_write_cb,
@@ -272,19 +300,26 @@ napi_value _Ziti_http_request_data(napi_env env, const napi_callback_info info) 
       NULL,
       NULL,
       CallJs_on_req_body,
-      &(addon_data->tsfn_on_req_body)
+      &(header->tsfn_on_req_body)
   );
   if (rc != napi_ok) {
     napi_throw_error(env, "EINVAL", "Failed to create threadsafe_function");
+    return NULL;
   }
-  ZITI_NODEJS_LOG(DEBUG, "napi_create_threadsafe_function addon_data->tsfn_on_req_body() : %p", addon_data->tsfn_on_req_body);
+  ZITI_NODEJS_LOG(DEBUG, "napi_create_threadsafe_function header->tsfn_on_req_body() : %p", header->tsfn_on_req_body);
 
   // Track pending write to prevent client reuse while write is in progress
   httpsReq->pending_write_count++;
   ZITI_NODEJS_LOG(DEBUG, "pending_write_count incremented to %d", httpsReq->pending_write_count);
 
   // Now, call the C-SDK to actually write the data over to the service
-  tlsuv_http_req_data(r, chunk, bufferLength, on_req_body );
+  rc = tlsuv_http_req_data(r, chunk, bufferLength, on_req_body );
+  if (rc != 0) {
+    // The SDK rejected the write and will not call on_req_body: report it here. The write never counted,
+    // and the client is not touched: if the response completed earlier, it went back to the pool then.
+    httpsReq->pending_write_count--;
+    report_req_body(addon_data, r, chunk, rc);
+  }
 
   return NULL;
 }

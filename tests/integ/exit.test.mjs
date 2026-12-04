@@ -1,0 +1,48 @@
+// A script that used the Ziti API has to be able to end by itself: once the work is done and the context is
+// shut down, nothing may keep node's event loop alive (an unreleased threadsafe function does). Each case runs
+// clients/exit-probe.mjs in a process of its own and expects it to exit without process.exit().
+// ziti.httpRequest has its own file: exit-http-request.test.mjs.
+import test from "node:test";
+import { setupNetwork } from "./helpers/ziti-cli.mjs";
+import { startServer } from "./helpers/servers.mjs";
+import { assertExitedByItself, runProbe } from "./helpers/exit-probe.mjs";
+
+test.suite("a process that used the Ziti API exits by itself", () => {
+    let server;
+    test.afterEach(async () => {
+        await server?.stop();
+        server = undefined;
+    });
+
+    // the echo server is only there for the dials; serviceAvailable needs the service but no terminator
+    const start = async (t) => {
+        const net = await setupNetwork(t.name);
+        server = await startServer("echo-server.mjs", net);
+        return net;
+    };
+
+    test("after ziti.serviceAvailable", async (t) => {
+        assertExitedByItself(await runProbe("service-available", await start(t)));
+    });
+
+    test("after ziti.dial and ziti.close", async (t) => {
+        assertExitedByItself(await runProbe("dial", await start(t)));
+    });
+
+    test("after ziti.dial, ziti.write and ziti.close", async (t) => {
+        assertExitedByItself(await runProbe("dial-write", await start(t)));
+    });
+
+    test("after the server ended a dialed connection", async (t) => {
+        const net = await start(t);
+        const result = await runProbe("dial-server-exits", net, {
+            on: { CONNECTED: () => server.stop() },
+        });
+        assertExitedByItself(result);
+    });
+
+    test("after a ziti.dial that failed", async (t) => {
+        const net = await start(t);
+        assertExitedByItself(await runProbe("dial-fails", net, { service: `${net.service}-missing` }));
+    });
+});

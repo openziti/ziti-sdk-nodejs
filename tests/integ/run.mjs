@@ -5,8 +5,6 @@
 // Starts the quickstart, runs `node --test` over the test files as a child, always stops the quickstart.
 // Node's test runner puts every test file in its own process, so the quickstart cannot be owned by a
 // test file; this script plays the part of py's session-scoped `quickstart` fixture.
-// The test run uses --test-force-exit (see below): when running a test file by hand, add it too, or the
-// process will not exit after the last test.
 //
 // Environment:
 //   ZITI_CLI                      ziti executable (default `ziti`)
@@ -122,10 +120,8 @@ try {
             ...(qs ? { ZITI_INTEG_HOME: home, ZITI_CONFIG_DIR: qs.cliConfigDir } : {}),
         };
         delete childEnv.NODE_TEST_CONTEXT;
-        // --test-force-exit: ziti.dial, ziti.serviceAvailable and a failing ziti.enroll never release their
-        // threadsafe functions, which keeps a test process alive for ever once it has used them
         child = spawn(process.execPath, [
-            "--test", "--test-force-exit", `--test-timeout=${perTestTimeoutMs}`,
+            "--test", `--test-timeout=${perTestTimeoutMs}`,
             "--test-reporter=spec", "--test-reporter-destination=stdout",
             "--test-reporter=junit", `--test-reporter-destination=${path.join(testdata, "integ-results.xml")}`,
             ...testFiles,

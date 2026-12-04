@@ -253,6 +253,32 @@ void track_service_to_hostname(const char* service_name, char* hostname, int por
 
 
 /**
+ * A tsfn keeps the process alive until it is released; the calls that are still queued are delivered first.
+ * Releasing a request's tsfns does not free its HttpsAddonData: JavaScript holds the request handle, which
+ * points into it, and httpRequestData / httpRequestEnd use that handle after the response has started.
+ */
+static void release_tsfn(napi_threadsafe_function* tsfn) {
+  if (*tsfn != NULL) {
+    napi_release_threadsafe_function(*tsfn, napi_tsfn_release);
+    *tsfn = NULL;
+  }
+}
+
+/**
+ * Gives the client of a request back to the pool: it is free again, and allocate_client, which waits on the
+ * pool's semaphore for a free client, can go on. Every request has to do this exactly once, or the pool
+ * (perKeyListMapCapacity clients per host and port) runs dry and the next request waits for ever, taking one
+ * of the threadpool's threads with it.
+ */
+static void return_client(HttpsAddonData* addon_data) {
+  addon_data->httpsClient->active = false;
+
+  struct ListMap* clientListMap = getInnerListMapValueForKey(HttpsClientListMap, addon_data->scheme_host_port);
+  ZITI_NODEJS_LOG(DEBUG, "<-------- returning sem for client: [%p] ", addon_data->httpsClient);
+  uv_sem_post(&(clientListMap->sem));
+}
+
+/**
  * Helper function to free HttpsAddonData and release associated resources.
  * Call this when the HTTP request is complete (EOF received or error occurred).
  */
@@ -264,18 +290,9 @@ static void free_https_addon_data(HttpsAddonData* addon_data) {
   ZITI_NODEJS_LOG(DEBUG, "freeing HttpsAddonData: %p", addon_data);
 
   // Release threadsafe functions
-  if (addon_data->tsfn_on_req != NULL) {
-    napi_release_threadsafe_function(addon_data->tsfn_on_req, napi_tsfn_release);
-  }
-  if (addon_data->tsfn_on_resp != NULL) {
-    napi_release_threadsafe_function(addon_data->tsfn_on_resp, napi_tsfn_release);
-  }
-  if (addon_data->tsfn_on_resp_body != NULL) {
-    napi_release_threadsafe_function(addon_data->tsfn_on_resp_body, napi_tsfn_release);
-  }
-  if (addon_data->tsfn_on_req_body != NULL) {
-    napi_release_threadsafe_function(addon_data->tsfn_on_req_body, napi_tsfn_release);
-  }
+  release_tsfn(&addon_data->tsfn_on_req);
+  release_tsfn(&addon_data->tsfn_on_resp);
+  release_tsfn(&addon_data->tsfn_on_resp_body);
 
   // Free allocated strings
   if (addon_data->service != NULL) {
@@ -442,24 +459,37 @@ void on_resp_body(tlsuv_http_req_t *req, char *body, ssize_t len) {
   }
   item->len = len;
 
-  // Determine if this is the final callback (EOF) - we'll release client AFTER accessing addon_data
-  bool is_eof = (NULL == body) && (UV_EOF == len);
+  // The body ends with (NULL, UV_EOF) when it is complete, or with (NULL, error) when the connection failed
+  // before that: nothing follows either way, and we'll release client AFTER accessing addon_data
+  bool is_end = (NULL == body) && (len < 0);
+  bool is_eof = is_end && (UV_EOF == len);
 
   ZITI_NODEJS_LOG(DEBUG, "calling tsfn_on_resp_body: %p", addon_data->tsfn_on_resp_body);
 
   // Initiate the call into the JavaScript callback.
   // IMPORTANT: Do this BEFORE releasing the client back to the pool to avoid use-after-free
   // if another thread grabs the client and overwrites addon_data fields.
-  int rc = napi_call_threadsafe_function(
-      addon_data->tsfn_on_resp_body,
-      item,
-      napi_tsfn_blocking);
-  if (rc != napi_ok) {
-    napi_throw_error(addon_data->env, "EINVAL", "failure to invoke JS callback");
+  if (addon_data->tsfn_on_resp_body != NULL) {
+    int rc = napi_call_threadsafe_function(
+        addon_data->tsfn_on_resp_body,
+        item,
+        napi_tsfn_blocking);
+    if (rc != napi_ok) {
+      napi_throw_error(addon_data->env, "EINVAL", "failure to invoke JS callback");
+    }
+  } else {
+    // already released: nothing is left to deliver this to
+    free((void*)item->body);
+    free(item);
+  }
+
+  // Nothing follows the end of the body, so the callback is done
+  if (is_end) {
+    release_tsfn(&addon_data->tsfn_on_resp_body);
   }
 
   // Handle response completion
-  if (is_eof) {
+  if (is_end) {
     HttpsReq* httpsReq = addon_data->httpsReq;
 
     // Mark response as complete
@@ -468,19 +498,20 @@ void on_resp_body(tlsuv_http_req_t *req, char *body, ssize_t len) {
       ZITI_NODEJS_LOG(DEBUG, "response_complete=true, pending_write_count=%d", httpsReq->pending_write_count);
     }
 
+    // NOTE: Do NOT mark client for purge on successful completion
+    // Purging is only for error cases - reusing healthy clients is fine
+    if (!is_eof) {
+      // The connection failed in the middle of the body. As for a response that failed (see on_resp), subsequent
+      // requests using that client would never get processed, so it has to be replaced.
+      ZITI_NODEJS_LOG(DEBUG, "*********** due to error, purge now necessary for client: [%p]", addon_data->httpsClient);
+      addon_data->httpsClient->purge = true;
+    }
+
     // Only release client if all pending writes are also complete
     // If writes are still pending, on_req_body will release the client when the last write completes
     if (httpsReq == NULL || httpsReq->pending_write_count == 0) {
       ZITI_NODEJS_LOG(DEBUG, "<--------- returning httpsClient [%p] back to pool", addon_data->httpsClient);
-      addon_data->httpsClient->active = false;
-
-      // NOTE: Do NOT mark client for purge on successful completion
-      // Purging is only for error cases - reusing healthy clients is fine
-
-      struct ListMap* clientListMap = getInnerListMapValueForKey(HttpsClientListMap, addon_data->scheme_host_port);
-
-      ZITI_NODEJS_LOG(DEBUG, "<-------- returning sem for client: [%p] ", addon_data->httpsClient);
-      uv_sem_post(&(clientListMap->sem));
+      return_client(addon_data);
       ZITI_NODEJS_LOG(DEBUG, "          after returning sem for client: [%p] ", addon_data->httpsClient);
     } else {
       ZITI_NODEJS_LOG(DEBUG, "deferring client release - %d writes still pending", httpsReq->pending_write_count);
@@ -723,6 +754,8 @@ void on_resp(tlsuv_http_resp_t *resp, void *data) {
     if (rc != napi_ok) {
       napi_throw_error(addon_data->env, "EINVAL", "failure to invoke JS callback");
     }
+    // the response is reported once
+    release_tsfn(&addon_data->tsfn_on_resp);
   }
 
   if (UV_EOF != resp->code && resp->code >= 0) {
@@ -731,6 +764,8 @@ void on_resp(tlsuv_http_resp_t *resp, void *data) {
     // Otherwise on_resp_body could fire later and double-post the semaphore
     resp->body_cb = on_resp_body;
   } else {
+    // Error case: body_cb won't be called, so nothing will use the body tsfn
+    release_tsfn(&addon_data->tsfn_on_resp_body);
     // TODO: Temporarily disabled to debug SEGV crash in link_write_cb
     // Error case: body_cb won't be called, so free addon_data now
     // free_https_addon_data(addon_data);
@@ -821,6 +856,13 @@ void on_client(uv_work_t* req, int status) {
 
   if (r == NULL) {
     ZITI_NODEJS_LOG(ERROR, "tlsuv_http_req returned NULL - request failed to initialize");
+    // no callback will ever come for this request
+    release_tsfn(&addon_data->tsfn_on_req);
+    release_tsfn(&addon_data->tsfn_on_resp);
+    release_tsfn(&addon_data->tsfn_on_resp_body);
+    // and nothing else will give its client back; one that could not start a request is not handed out again
+    addon_data->httpsClient->purge = true;
+    return_client(addon_data);
     return;
   }
 
@@ -846,6 +888,8 @@ void on_client(uv_work_t* req, int status) {
     if (rc != napi_ok) {
       napi_throw_error(addon_data->env, "EINVAL", "failure to invoke JS callback");
     }
+    // on_req is called once, for the request that was just created
+    release_tsfn(&addon_data->tsfn_on_req);
   }
 }
 
@@ -873,6 +917,11 @@ napi_value _Ziti_http_request(napi_env env, const napi_callback_info info) {
   napi_value jsRetval;
   int rc;
 
+  // What this function allocates for itself, and frees before it returns.
+  char* serviceName = NULL;
+  char* schemeHostPort = NULL;
+  char* header_element = NULL;
+
   ZITI_NODEJS_LOG(DEBUG, "entered");
 
   if (NULL == HttpsClientListMap) {
@@ -892,6 +941,8 @@ napi_value _Ziti_http_request(napi_env env, const napi_callback_info info) {
     return NULL;
   }
 
+  // From here on, a request that cannot be started ends at `fail`: nothing has been queued, and JavaScript has
+  // no handle to the request yet, so what was allocated for it (and the threadsafe functions) can go.
   HttpsAddonData* addon_data = calloc(1, sizeof(HttpsAddonData));
   ZITI_NODEJS_LOG(DEBUG, "allocated addon_data : %p", addon_data);
   addon_data->env = env;
@@ -917,14 +968,12 @@ napi_value _Ziti_http_request(napi_env env, const napi_callback_info info) {
 
   if (serviceNameSpecified && schemeHostPortSpecified) {
     napi_throw_error(env, "EINVAL", "both serviceName and schemeHostPort were specified; they are mutually exclusive");
-    return NULL;
+    goto fail;
   }
   if (!serviceNameSpecified && !schemeHostPortSpecified) {
     napi_throw_error(env, "EINVAL", "both serviceName and schemeHostPort were unspecified; must specify one");
-    return NULL;
+    goto fail;
   }
-
-  char* serviceName;
 
   if (serviceNameSpecified) {
     // Obtain serviceName length
@@ -932,7 +981,7 @@ napi_value _Ziti_http_request(napi_env env, const napi_callback_info info) {
     status = napi_get_value_string_utf8(env, args[0], NULL, 0, &serviceName_len);
     if (status != napi_ok) {
       napi_throw_error(env, "EINVAL", "serviceName is not a string");
-      return NULL;
+      goto fail;
     }
 
     // Obtain serviceName
@@ -940,11 +989,9 @@ napi_value _Ziti_http_request(napi_env env, const napi_callback_info info) {
     status = napi_get_value_string_utf8(env, args[0], serviceName, serviceName_len+1, &result);
     if (status != napi_ok) {
       napi_throw_error(env, "EINVAL", "Failed to obtain serviceName");
-      return NULL;
+      goto fail;
     }
   }
-
-  char* schemeHostPort;
 
   if (schemeHostPortSpecified) {
     // Obtain schemeHostPort length
@@ -952,7 +999,7 @@ napi_value _Ziti_http_request(napi_env env, const napi_callback_info info) {
     status = napi_get_value_string_utf8(env, args[1], NULL, 0, &schemeHostPort_len);
     if (status != napi_ok) {
       napi_throw_error(env, "EINVAL", "schemeHostPort is not a string");
-      return NULL;
+      goto fail;
     }
 
     // Obtain schemeHostPort
@@ -960,14 +1007,14 @@ napi_value _Ziti_http_request(napi_env env, const napi_callback_info info) {
     status = napi_get_value_string_utf8(env, args[1], schemeHostPort, schemeHostPort_len+1, &result);
     if (status != napi_ok) {
       napi_throw_error(env, "EINVAL", "Failed to obtain schemeHostPort");
-      return NULL;
+      goto fail;
     }
   
     struct tlsuv_url_s url_parse = {0};
     rc = tlsuv_parse_url(&url_parse, schemeHostPort);
     if (rc != 0) {
       napi_throw_error(env, "EINVAL", "schemeHostPort is not a valid URL");
-      return NULL;
+      goto fail;
     }
 
     addon_data->scheme_host_port = strdup(schemeHostPort);
@@ -980,7 +1027,7 @@ napi_value _Ziti_http_request(napi_env env, const napi_callback_info info) {
     hostname_port = getHostnamePortForService(serviceName);
     if (NULL == hostname_port) {
       napi_throw_error(env, "EINVAL", "Unknown serviceName");
-      return NULL;
+      goto fail;
     }
     addon_data->service = strdup(serviceName);
 
@@ -1008,14 +1055,14 @@ napi_value _Ziti_http_request(napi_env env, const napi_callback_info info) {
   status = napi_get_value_string_utf8(env, args[2], NULL, 0, &method_len);
   if (status != napi_ok) {
     napi_throw_error(env, "EINVAL", "method is not a string");
-    return NULL;
+    goto fail;
   }
   // Obtain method
   addon_data->method = calloc(1, method_len+2);
   status = napi_get_value_string_utf8(env, args[2], addon_data->method, method_len+1, &result);
   if (status != napi_ok) {
     napi_throw_error(env, "EINVAL", "Failed to obtain method");
-    return NULL;
+    goto fail;
   }
 
   ZITI_NODEJS_LOG(DEBUG, "method: %s", addon_data->method);
@@ -1025,14 +1072,14 @@ napi_value _Ziti_http_request(napi_env env, const napi_callback_info info) {
   status = napi_get_value_string_utf8(env, args[3], NULL, 0, &path_len);
   if (status != napi_ok) {
     napi_throw_error(env, "EINVAL", "path is not a string");
-    return NULL;
+    goto fail;
   }
   // Obtain path
   addon_data->path = calloc(1, path_len+2);
   status = napi_get_value_string_utf8(env, args[3], addon_data->path, path_len+1, &result);
   if (status != napi_ok) {
     napi_throw_error(env, "EINVAL", "Failed to obtain path");
-    return NULL;
+    goto fail;
   }
 
   ZITI_NODEJS_LOG(DEBUG, "path: %s", addon_data->path);
@@ -1053,7 +1100,7 @@ napi_value _Ziti_http_request(napi_env env, const napi_callback_info info) {
     rc = napi_create_string_utf8(env, "on_req", NAPI_AUTO_LENGTH, &work_name);
     if (rc != napi_ok) {
       napi_throw_error(env, "EINVAL", "Failed to create string");
-      return NULL;
+      goto fail;
     }
 
     // Convert the callback retrieved from JavaScript into a thread-safe function (tsfn) 
@@ -1074,7 +1121,7 @@ napi_value _Ziti_http_request(napi_env env, const napi_callback_info info) {
     ZITI_NODEJS_LOG(DEBUG, "2: %d", rc);
     if (rc != napi_ok) {
       napi_throw_error(env, "EINVAL", "Failed to create threadsafe_function");
-      return NULL;
+      goto fail;
     }
     ZITI_NODEJS_LOG(DEBUG, "napi_create_threadsafe_function addon_data->tsfn_on_req() : %p", addon_data->tsfn_on_req);
   }
@@ -1093,7 +1140,7 @@ napi_value _Ziti_http_request(napi_env env, const napi_callback_info info) {
     rc = napi_create_string_utf8(env, "on_resp", NAPI_AUTO_LENGTH, &work_name);
     if (rc != napi_ok) {
       napi_throw_error(env, "EINVAL", "Failed to create string");
-      return NULL;
+      goto fail;
     }
 
     // Convert the callback retrieved from JavaScript into a thread-safe function (tsfn) 
@@ -1113,7 +1160,7 @@ napi_value _Ziti_http_request(napi_env env, const napi_callback_info info) {
     );
     if (rc != napi_ok) {
       napi_throw_error(env, "EINVAL", "Failed to create threadsafe_function");
-      return NULL;
+      goto fail;
     }
     ZITI_NODEJS_LOG(DEBUG, "napi_create_threadsafe_function addon_data->tsfn_on_resp() : %p", addon_data->tsfn_on_resp);
   }
@@ -1129,7 +1176,7 @@ napi_value _Ziti_http_request(napi_env env, const napi_callback_info info) {
   rc = napi_create_string_utf8(env, "on_resp_data", NAPI_AUTO_LENGTH, &work_name);
   if (rc != napi_ok) {
     napi_throw_error(env, "EINVAL", "Failed to create string");
-    return NULL;
+    goto fail;
   }
 
   // Convert the callback retrieved from JavaScript into a thread-safe function (tsfn) 
@@ -1149,7 +1196,7 @@ napi_value _Ziti_http_request(napi_env env, const napi_callback_info info) {
   );
   if (rc != napi_ok) {
     napi_throw_error(env, "EINVAL", "Failed to create threadsafe_function");
-    return NULL;
+    goto fail;
   }
   ZITI_NODEJS_LOG(DEBUG, "napi_create_threadsafe_function addon_data->tsfn_on_resp_body() : %p", addon_data->tsfn_on_resp_body);
 
@@ -1159,17 +1206,23 @@ napi_value _Ziti_http_request(napi_env env, const napi_callback_info info) {
   uint32_t i;
   status = napi_get_array_length(env, args[4], &addon_data->headers_array_length);
   if (status != napi_ok) {
+    addon_data->headers_array_length = 0;
     napi_throw_error(env, "EINVAL", "Failed to obtain headers array");
-    return NULL;
+    goto fail;
   }
   ZITI_NODEJS_LOG(DEBUG, "headers_array_length: %d", addon_data->headers_array_length);
+  if (addon_data->headers_array_length > sizeof(addon_data->header_name) / sizeof(addon_data->header_name[0])) {
+    addon_data->headers_array_length = 0;
+    napi_throw_error(env, "EINVAL", "Too many headers");
+    goto fail;
+  }
   for (i = 0; i < addon_data->headers_array_length; i++) {
 
     napi_value headers_array_element;
     status = napi_get_element(env, args[4], i, &headers_array_element);
     if (status != napi_ok) {
       napi_throw_error(env, "EINVAL", "Failed to obtain headers element");
-      return NULL;
+      goto fail;
     }
 
     // Obtain element length
@@ -1177,7 +1230,7 @@ napi_value _Ziti_http_request(napi_env env, const napi_callback_info info) {
     status = napi_get_value_string_utf8(env, headers_array_element, NULL, 0, &element_len);
     if (status != napi_ok) {
       napi_throw_error(env, "EINVAL", "header arry element is not a string");
-      return NULL;
+      goto fail;
     }
     ZITI_NODEJS_LOG(DEBUG, "element_len: %zd", element_len);
 
@@ -1188,30 +1241,34 @@ napi_value _Ziti_http_request(napi_env env, const napi_callback_info info) {
     }
 
     // Obtain element
-    char* header_element = calloc(1, element_len+2);
+    header_element = calloc(1, element_len+2);
     status = napi_get_value_string_utf8(env, headers_array_element, header_element, element_len+1, &result);
     if (status != napi_ok) {
       napi_throw_error(env, "EINVAL", "Failed to obtain element");
-      return NULL;
+      goto fail;
     }
     ZITI_NODEJS_LOG(DEBUG, "header_element: %s", header_element);
 
     char * header_name = strtok(header_element, ":");
     if (NULL == header_name) {
       napi_throw_error(env, "EINVAL", "Failed to split header element");
-      return NULL;
+      goto fail;
     }
     char * header_value = strtok(NULL, ":");
-    if (strlen(header_value) < 1) {
+    if (NULL == header_value || strlen(header_value) < 1) {
       napi_throw_error(env, "EINVAL", "Failed to split header element");
-      return NULL;
+      goto fail;
     }
 
     addon_data->header_name[i] = strdup(header_name);
     addon_data->header_value[i] = strdup(header_value);
 
     free(header_element);
+    header_element = NULL;
   }
+
+  free(serviceName);
+  free(schemeHostPort);
 
   //
   // Queue the HTTP request.  First thing that happens in the flow is to allocate a client from the pool
@@ -1230,6 +1287,13 @@ napi_value _Ziti_http_request(napi_env env, const napi_callback_info info) {
     return NULL;
   }
   return jsRetval;
+
+fail:
+  free(serviceName);
+  free(schemeHostPort);
+  free(header_element);
+  free_https_addon_data(addon_data);
+  return NULL;
 }
 
 

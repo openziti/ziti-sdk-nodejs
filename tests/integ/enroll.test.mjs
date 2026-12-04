@@ -30,9 +30,6 @@ test.suite("ziti.enroll", () => {
         await ziti.init(file);
     });
 
-    // Note: when ziti_enroll() fails at once (these two cases), z_enroll in src/ziti_enroll.c never releases its
-    // threadsafe function, so the promise rejects but the process can then never exit. The runner's
-    // --test-force-exit lets the run end anyway; a bare `node --test` of this file hangs.
     test("enroll rejects for a missing jwt path", async () => {
         await assert.rejects(ziti.enroll(path.join(tmp(), "missing.jwt")));
     });

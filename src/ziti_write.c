@@ -24,6 +24,14 @@ typedef struct WriteItem {
   ssize_t status;
 } WriteItem;
 
+// What one ziti_write() needs until its callback runs. It is not kept in the connection's data: that holds
+// one tsfn slot for all the writes on the connection (and is another struct altogether for the clients of a
+// listener), and every tsfn that is not released keeps the process alive.
+typedef struct WriteCtx {
+  napi_threadsafe_function tsfn_on_write;
+  void* chunk;
+} WriteCtx;
+
 
 /**
  * This function is responsible for calling the JavaScript 'write' callback function 
@@ -106,9 +114,9 @@ static void CallJs_on_write(napi_env env, napi_value js_cb, void* context, void*
  */
 static void on_write(ziti_connection conn, ssize_t status, void *ctx) {
 
-  ConnAddonData* addon_data = (ConnAddonData*) ziti_conn_data(conn);
+  WriteCtx* write_ctx = (WriteCtx*) ctx;
 
-  ZITI_NODEJS_LOG(DEBUG, "on_write cb entered: addon_data: %p", addon_data);
+  ZITI_NODEJS_LOG(DEBUG, "on_write cb entered: write_ctx: %p", write_ctx);
 
   WriteItem* item = memset(malloc(sizeof(*item)), 0, sizeof(*item));
   item->conn = conn;
@@ -118,12 +126,18 @@ static void on_write(ziti_connection conn, ssize_t status, void *ctx) {
   // The call into JavaScript will not have happened 
   // when this function returns, but it will be queued.
   napi_status nstatus = napi_call_threadsafe_function(
-      addon_data->tsfn_on_write,
+      write_ctx->tsfn_on_write,
       item,
       napi_tsfn_blocking);
   if (nstatus != napi_ok) {
     ZITI_NODEJS_LOG(ERROR, "Unable to napi_call_threadsafe_function");
   }
+
+  // The SDK calls this once per ziti_write(), and is done with the chunk. Releasing the tsfn lets the call
+  // that was just queued be delivered first.
+  napi_release_threadsafe_function(write_ctx->tsfn_on_write, napi_tsfn_release);
+  free(write_ctx->chunk);
+  free(write_ctx);
 }
 
 
@@ -152,8 +166,6 @@ napi_value _ziti_write(napi_env env, const napi_callback_info info) {
   }
   ziti_connection conn = (ziti_connection)js_conn;
 
-  ConnAddonData* addon_data = (ConnAddonData*) ziti_conn_data(conn);
-
   // Obtain data to write (we expect a Buffer)
   void*  buffer;
   size_t bufferLength;
@@ -165,6 +177,9 @@ napi_value _ziti_write(napi_env env, const napi_callback_info info) {
   // Since the underlying Buffer's lifetime is not guaranteed if it's managed by the VM, we will copy the chunk into our heap
   void* chunk = memset(malloc(bufferLength), 0, bufferLength);
   memcpy(chunk, buffer, bufferLength);
+
+  WriteCtx* write_ctx = calloc(1, sizeof(*write_ctx));
+  write_ctx->chunk = chunk;
 
   // Obtain ptr to JS 'write' callback function
   napi_value js_write_cb = args[2];
@@ -195,14 +210,21 @@ napi_value _ziti_write(napi_env env, const napi_callback_info info) {
       NULL,
       NULL,
       CallJs_on_write,
-      &(addon_data->tsfn_on_write));
+      &(write_ctx->tsfn_on_write));
   if (status != napi_ok) {
     napi_throw_error(env, NULL, "Failed to napi_create_threadsafe_function");
+    free(chunk);
+    free(write_ctx);
+    return NULL;
   }
 
   // Now, call the C-SDK to actually write the data over to the service
   ZITI_NODEJS_LOG(DEBUG, "call ziti_write");
-  ziti_write(conn, chunk, bufferLength, on_write, NULL);
+  int rc = ziti_write(conn, chunk, bufferLength, on_write, write_ctx);
+  if (rc != 0) {
+    // the SDK will not call on_write: report the failure through it ourselves, which also cleans up
+    on_write(conn, rc, write_ctx);
+  }
   ZITI_NODEJS_LOG(DEBUG, "back from ziti_write");
 
   return NULL;
