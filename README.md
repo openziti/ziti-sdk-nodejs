@@ -256,8 +256,8 @@ What you need:
 - the built addon (`npm run build`) and the dev dependencies (`npm ci`, which brings Express for the test server);
 - the [`ziti` CLI](https://github.com/openziti/ziti/releases) on the `PATH` (or `ZITI_CLI=/path/to/ziti`).
 
-CI runs them on every supported Node.js against the latest release of each `ziti` LTS line (`lts-versions.json` in
-openziti/ziti); `ZITI_CLI` points a local run at any of those.
+CI runs them on every supported Node.js on Linux x64, macOS (arm64 and x64) and Windows x64, against the latest
+release of each `ziti` LTS line (`lts-versions.json` in openziti/ziti). `ZITI_CLI` points a local run at any release.
 
 `tests/integ/run.mjs` starts a throwaway `ziti edge quickstart`, runs the tests against it and stops it, whatever
 happens. The quickstart has its own `ziti edge login`, so your own CLI login is not touched.
