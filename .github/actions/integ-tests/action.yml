@@ -1,0 +1,78 @@
+name: Integration tests
+description: >
+  Runs the integration tests (tests/integ) on every supported Node.js (.github/node-versions.json) against one
+  ziti release, reports the results and keeps the logs of a failed run. The caller has checked out the
+  repository, unpacked the addon into build/, run `npm ci --ignore-scripts` and set up a Node.js for npm.
+  It can be called more than once in a job, once per ziti release. The release it gets (a tag such as v2.0.9) is
+  the one that names its results (testdata/ziti-<release>/node-<N>/), its report check and its log artifact.
+
+inputs:
+  ziti-version:
+    description: >
+      which ziti release to test against, as setup-cli's `version` input takes it: active-lts, maint-lts, stable, or
+      a tag regex (then end it with $, so that v1.6.2 does not match v1.6.23)
+    required: true
+  github-token:
+    description: >
+      token for the gh calls of setup-cli and for the test report (a composite action cannot read secrets)
+    required: true
+
+runs:
+  using: composite
+  steps:
+    # setup-cli installs into the same place on every call: its download refuses to overwrite the bundle of the
+    # previous call, and on Windows its unzip would stop to ask before replacing ziti.exe
+    - name: Clear the previous ziti CLI
+      shell: bash
+      run: rm -rf "$RUNNER_TEMP/ziti.bundle" "$RUNNER_TEMP/ziti-cli"
+
+    # the release (a tag, v2.0.9) the alias resolved to is steps.cli.outputs.version, used from here on
+    - name: Get ziti CLI
+      id: cli
+      uses: openziti/ziti/setup-cli@main
+      with:
+        version: ${{ inputs.ziti-version }}
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+
+    # the guard for the step above: tests must not run against the release of the previous call
+    - name: Check the ziti CLI
+      shell: bash
+      env:
+        ZITI_VERSION: ${{ steps.cli.outputs.version }}
+      run: bash .github/scripts/check-ziti-version.sh "$ZITI_VERSION"
+
+    # what every run leaves is collected in testdata/ziti-<release>/node-<N>/ (quickstart/ and integ-results.xml)
+    - name: Run the integration tests on every Node.js
+      id: run
+      shell: bash
+      env:
+        RUNS_DIR: testdata/ziti-${{ steps.cli.outputs.version }}
+        SUMMARY_TITLE: Integration tests with ziti ${{ steps.cli.outputs.version }}
+      run: bash .github/scripts/run-on-node-versions.sh npm run test:integ
+
+    - name: Upload test summary
+      if: ${{ !cancelled() && steps.run.conclusion != 'skipped' }}
+      uses: mikepenz/action-junit-report@v6
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+      with:
+        # one check per platform and ziti release (the default name is the same for all of them); the Node.js
+        # versions are in it, as the prefix of the test suite names
+        check_name: 'integ ${{ runner.os }}/${{ runner.arch }} ziti-${{ steps.cli.outputs.version }}'
+        # the version is the release tag, it carries the v
+        job_summary_text: 'integration test results with ziti ${{ steps.cli.outputs.version }} on ${{ runner.os }}/${{ runner.arch }}'
+        detailed_summary: 'true'
+        include_skipped: 'true'
+        check_retries: 'true'
+        group_suite: 'true'
+        report_paths: testdata/ziti-${{ steps.cli.outputs.version }}/*/integ-results.xml
+
+    # the identities in the quickstart home hold private keys of a network that is gone by now; upload the logs only
+    - name: Upload logs
+      if: ${{ !cancelled() && steps.run.outcome == 'failure' }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: integ-logs-${{ runner.os }}-${{ runner.arch }}-ziti-${{ steps.cli.outputs.version }}
+        path: testdata/ziti-${{ steps.cli.outputs.version }}/**/quickstart/**/*.log
+        if-no-files-found: ignore
