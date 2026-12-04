@@ -327,6 +327,34 @@ jobs:
         path: testdata/quickstart/**/*.log
         if-no-files-found: ignore
 
+  # One job to wait for, and to require in a branch protection rule: the names of the test and integ jobs follow
+  # the Node versions and the ziti LTS lines. It runs whatever happened to them and fails unless all of them
+  # succeeded; a job that was skipped (after a failed build, say) is not a success either.
+  # Not a prerequisite of publish: integ is not one (yet).
+  test-summary:
+    name: Test summary
+    needs:
+      - test
+      - integ
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+    - name: Check the results
+      shell: bash
+      env:
+        UNIT: ${{ needs.test.result }}
+        INTEG: ${{ needs.integ.result }}
+      run: |
+        {
+          echo "| tests | result |"
+          echo "|---|---|"
+          echo "| unit tests (test) | ${UNIT} |"
+          echo "| integration tests (integ) | ${INTEG} |"
+        } >> "$GITHUB_STEP_SUMMARY"
+        echo "unit tests: ${UNIT}, integration tests: ${INTEG}"
+        [ "${UNIT}" = success ] && [ "${INTEG}" = success ]
+
   publish:
     name: Publish Release
     needs:
