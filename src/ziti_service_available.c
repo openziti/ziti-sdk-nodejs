@@ -125,6 +125,11 @@ static void on_service_available(ziti_context nf_ctx, const ziti_service* servic
   if (nstatus != napi_ok) {
     ZITI_NODEJS_LOG(ERROR, "Unable to napi_call_threadsafe_function");
   }
+
+  // The SDK calls this once per ziti_service_available(): the tsfn has done its job. Releasing it lets the
+  // queued call be delivered first, and stops it from keeping the process alive.
+  napi_release_threadsafe_function(addon_data->tsfn, napi_tsfn_release);
+  free(addon_data);
 }
 
 /**
