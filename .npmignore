@@ -121,3 +121,6 @@ build/
 # vcpkg
 vcpkg/
 .ci.cache/
+
+# integration test results and the throwaway quickstart (npm run test:integ), which holds private keys
+testdata/

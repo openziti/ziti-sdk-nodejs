@@ -110,3 +110,6 @@ dist
 # Jetbrains tools
 .idea/
 cmake-build-*
+
+# integration test results (npm run test:integ)
+testdata/

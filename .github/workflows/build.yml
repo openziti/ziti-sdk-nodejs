@@ -47,6 +47,38 @@ jobs:
           echo "versions=$(jq -c .versions .github/node-versions.json)" >> "$GITHUB_OUTPUT"
           echo "oldest=$(jq -r '.versions | min' .github/node-versions.json)" >> "$GITHUB_OUTPUT"
 
+  # The ziti releases the integration tests run against: the latest release of the active and of the maintenance
+  # LTS line (lts-versions.json in openziti/ziti), picked the way setup-cli's active-lts and maint-lts do. Resolved
+  # once, so that every job of a run uses the same releases, and before the integ matrix is expanded, so that the
+  # job names can show them. (Not by calling setup-cli twice: its download refuses to overwrite its own file.)
+  ziti-targets:
+    name: ziti targets
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      versions: ${{ steps.read.outputs.versions }}
+    steps:
+      - name: Resolve the LTS releases
+        id: read
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          lts=$(gh api repos/openziti/ziti/contents/lts-versions.json -H "Accept: application/vnd.github.raw")
+          releases=$(gh release list --repo openziti/ziti --limit 200 --json tagName,isPrerelease,publishedAt \
+            --jq 'sort_by(.publishedAt) | .[] | select(.isPrerelease == false) | .tagName')
+          versions=()
+          for key in active maintenance; do
+            minor=$(jq -r ".$key // empty" <<< "$lts")
+            [ -n "$minor" ] || { echo "::error ::no $key entry in lts-versions.json"; exit 1; }
+            tag=$(grep -E "^v${minor}\." <<< "$releases" | tail -1)
+            [ -n "$tag" ] || { echo "::error ::no release on the $key LTS line ($minor)"; exit 1; }
+            echo "$key LTS line $minor: $tag"
+            versions+=("$tag")
+          done
+          echo "versions=$(printf '%s\n' "${versions[@]}" | jq -R . | jq -cs .)" >> "$GITHUB_OUTPUT"
+
   # -------------------------------------------------------------------------------
   #  Do a clean build once per platform, test it on every supported Node.js, and publish
   # -------------------------------------------------------------------------------
@@ -239,6 +271,127 @@ jobs:
     - name: Run tests
       shell: bash
       run: npm test
+
+  # Integration tests: tests/integ/run.mjs starts a throwaway `ziti edge quickstart` and runs the tests against it.
+  # Every Node runs against the latest release of the ziti LTS lines, on the platforms below. Not on Linux arm64
+  # (setup-cli picks the CLI by `uname -m`, which is aarch64 there, the release names it arm64) and not on Windows
+  # arm64 (ziti has no CLI release for it).
+  # Not a prerequisite of publish (yet).
+  integ:
+    name: Integration tests on Node-${{ matrix.node_ver }} ${{ matrix.config.target }}/${{ matrix.config.arch }} with ziti ${{ matrix.ziti_ver }}
+    runs-on: ${{ matrix.config.os }}
+    needs:
+      - node-targets
+      - ziti-targets
+      - build
+    permissions:
+      contents: read
+      checks: write # for the junit report
+
+    strategy:
+      matrix:
+        config:
+          - { os: ubuntu-22.04,   target: "linux", arch: "x64" }
+          - { os: macos-15,       target: "macos", arch: "arm64" }
+          - { os: macos-15-intel, target: "macos", arch: "x64" }
+          - { os: windows-latest, target: "windows", arch: "x64" }
+        node_ver: ${{ fromJSON(needs.node-targets.outputs.versions) }}
+        # release tags, see ziti-targets
+        ziti_ver: ${{ fromJSON(needs.ziti-targets.outputs.versions) }}
+      fail-fast: false
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v7
+
+    - name: Node Version
+      uses: actions/setup-node@v7
+      with:
+        node-version: ${{ matrix.node_ver }}
+
+    - name: Download addon
+      uses: actions/download-artifact@v8
+      with:
+        name: ziti_nodejs_${{ matrix.config.target }}_${{ matrix.config.arch }}
+        path: ./artifact
+
+    - name: Unpack addon
+      shell: bash
+      run: |
+        mkdir -p build
+        tar -xzf "$(find artifact -name 'ziti_sdk_nodejs*.tar.gz')" -C build
+        find build -type f
+
+    - name: Get ziti CLI
+      uses: openziti/ziti/setup-cli@main
+      with:
+        # a tag regex: the trailing $ keeps v1.6.2 from matching v1.6.23
+        version: ${{ matrix.ziti_ver }}$
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+    # --ignore-scripts: the addon is already unpacked, `npm ci` must not build or download one (the install script)
+    - name: Install dev dependencies
+      shell: bash
+      run: npm ci --ignore-scripts
+
+    # the runner leaves its quickstart home, logs included, in testdata/quickstart
+    - name: Run integration tests
+      shell: bash
+      run: npm run test:integ
+
+    - name: Upload test summary
+      if: ${{ !cancelled() }}
+      uses: mikepenz/action-junit-report@v6
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      with:
+        # one check per matrix entry (the default name is the same for all of them)
+        check_name: 'integ Node-${{ matrix.node_ver }} ${{ matrix.config.target }}/${{ matrix.config.arch }} ziti-${{ matrix.ziti_ver }}'
+        # the version output is the release tag, it carries the v
+        job_summary_text: 'integration test results with ziti ${{ matrix.ziti_ver }} on Node-${{ matrix.node_ver }} ${{ matrix.config.target }}/${{ matrix.config.arch }}'
+        detailed_summary: 'true'
+        include_skipped: 'true'
+        check_retries: 'true'
+        group_suite: 'true'
+        report_paths: testdata/integ-results.xml
+
+    # the identities in the quickstart home hold private keys of a network that is gone by now; upload the logs only
+    - name: Upload logs
+      if: ${{ failure() }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: integ-logs-node-${{ matrix.node_ver }}-${{ matrix.config.target }}-${{ matrix.config.arch }}-ziti-${{ matrix.ziti_ver }}
+        path: testdata/quickstart/**/*.log
+        if-no-files-found: ignore
+
+  # One job to wait for, and to require in a branch protection rule: the names of the test and integ jobs follow
+  # the Node versions and the ziti LTS lines. It runs whatever happened to them and fails unless all of them
+  # succeeded; a job that was skipped (after a failed build, say) is not a success either.
+  # Not a prerequisite of publish: integ is not one (yet).
+  test-summary:
+    name: Test summary
+    needs:
+      - test
+      - integ
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+    - name: Check the results
+      shell: bash
+      env:
+        UNIT: ${{ needs.test.result }}
+        INTEG: ${{ needs.integ.result }}
+      run: |
+        {
+          echo "| tests | result |"
+          echo "|---|---|"
+          echo "| unit tests (test) | ${UNIT} |"
+          echo "| integration tests (integ) | ${INTEG} |"
+        } >> "$GITHUB_STEP_SUMMARY"
+        echo "unit tests: ${UNIT}, integration tests: ${INTEG}"
+        [ "${UNIT}" = success ] && [ "${INTEG}" = success ]
 
   publish:
     name: Publish Release

@@ -241,4 +241,65 @@ cd ziti-sdk-nodejs
 npm run build
 ```
 
+# Tests
+
+`npm test` runs the unit tests (`tests/*.test.*js`). They load the built addon and need no Ziti network, so
+build first (`npm run build`).
+
+## Integration tests
+
+`npm run test:integ` runs `tests/integ/*.test.mjs` against a real Ziti network: enrolling an identity, dialing and
+binding a service (echo), and `httpRequest` against an Express app served over Ziti with `ziti.express`.
+
+What you need:
+
+- the built addon (`npm run build`) and the dev dependencies (`npm ci`, which brings Express for the test server);
+- the [`ziti` CLI](https://github.com/openziti/ziti/releases) on the `PATH` (or `ZITI_CLI=/path/to/ziti`).
+
+CI runs them on every supported Node.js on Linux x64, macOS (arm64 and x64) and Windows x64, against the latest
+release of each `ziti` LTS line (`lts-versions.json` in openziti/ziti). `ZITI_CLI` points a local run at any release.
+
+`tests/integ/run.mjs` starts a throwaway `ziti edge quickstart`, runs the tests against it and stops it, whatever
+happens. The quickstart has its own `ziti edge login`, so your own CLI login is not touched.
+It listens on controller port 1280, so there can be only one on a machine: stop the quickstart of the C or Python
+suites first (the runner says so if the port is taken). The JUnit report goes to `testdata/integ-results.xml`.
+
+The quickstart's directory is kept, after every run, in `testdata/quickstart` (git-ignored), so that a failing test
+can be looked into afterwards: `qs.log`, the quickstart's data, the identities and JWTs the tests created and the
+logs of their server processes are in it. The next run replaces it. To bring the network back up and look at it with
+the `ziti` CLI, which the quickstart logged in inside that directory:
+
+``` sh
+ziti edge quickstart --home testdata/quickstart
+ZITI_CONFIG_DIR=testdata/quickstart/cli ziti edge list identities   # in another terminal
+```
+
+The directory holds the private keys of the throwaway network's identities.
+
+To iterate against a quickstart you already have running (and are logged in to with the `ziti` CLI), skip the
+startup:
+
+``` sh
+ZITI_INTEG_EXISTING=1 npm run test:integ
+```
+
+A single test file, by hand, against that running quickstart:
+
+``` sh
+ZITI_INTEG=1 node --test --test-force-exit tests/integ/dial-echo.test.mjs
+```
+
+`--test-force-exit` is needed because the addon does not release some native handles yet (`ziti.dial`,
+`ziti.serviceAvailable` and a failing `ziti.enroll`), which keeps the process alive after the last test.
+
+| Variable | Meaning |
+|---|---|
+| `ZITI_CLI` | the `ziti` executable (default `ziti`) |
+| `ZITI_INTEG_EXISTING=1` | use the running quickstart, start and stop nothing |
+| `ZITI_INTEG_CTRL_PORT` | controller port to probe (default 1280); the quickstart itself is not told |
+| `ZITI_INTEG_READY_TIMEOUT_MS` | wait for the quickstart to come up (default 90000) |
+| `ZITI_INTEG_KILL_TIMEOUT_MS` | SIGTERM-to-SIGKILL delay when stopping it (default 10000) |
+| `ZITI_INTEG_TEST_FILES` | space-separated test files to run instead of all of them |
+| `ZITI_LOG` | SDK log level in the test processes (default 3) |
+
 Copyright&copy;  NetFoundry, Inc.
