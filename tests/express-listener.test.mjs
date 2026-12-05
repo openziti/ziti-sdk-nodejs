@@ -7,7 +7,9 @@ const require = createRequire(import.meta.url);
 // ziti.express gets its connections from the native addon through ziti.ziti_listen: one connect event per
 // Ziti client, then data events for that client, then one with no data when it ends. The addon needs a Ziti
 // network, so it is faked here (the lib files reach it through an implicit global named `ziti`). Everything
-// else is real: Express, the listener, ZitiSocket and Node's own HTTP server, parser included.
+// else is real: the listener, ZitiSocket and Node's own HTTP server, parser included. Express is not used:
+// CI runs the unit tests without installing the dev dependencies, and the listener does not depend on it
+// (tests/integ/express-connections.test.mjs covers a real Express app over a real network).
 const written = new Map(); // client handle -> the Buffers written to that client
 let listener = null; // what ziti.ziti_listen was given
 globalThis.ziti = {
@@ -22,11 +24,15 @@ globalThis.ziti = {
     },
 };
 
-const express = require("express");
 const { express: zitiExpress } = require("../lib/express.js");
 
-const app = zitiExpress(express, "listener-test");
-app.get("/:name", (req, res) => res.json({ path: req.params.name }));
+// all that ziti.express asks of `express` is a function that returns a request handler: it puts its own `listen`
+// on it. This one answers GET /<name> with {"path":"<name>"}
+const handler = (req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ path: req.url.slice(1) }));
+};
+const app = zitiExpress(() => handler, "listener-test");
 app.listen(0, () => {});
 
 let lastClient = 0;
