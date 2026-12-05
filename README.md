@@ -259,7 +259,7 @@ build first (`npm run build`).
 ## Integration tests
 
 `npm run test:integ` runs `tests/integ/*.test.mjs` against a real Ziti network: enrolling an identity, dialing and
-binding a service (echo), and `httpRequest` against an Express app served over Ziti with `ziti.express`.
+binding a service (echo), and `httpRequest` and several open connections against an Express app served over Ziti with `ziti.express`.
 
 What you need:
 
