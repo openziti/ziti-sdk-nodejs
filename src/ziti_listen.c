@@ -145,8 +145,8 @@ static ssize_t on_listen_client_data(ziti_connection client, const uint8_t *data
   }
 
   // The client is not closed here, whichever way it ended: the SDK keeps a connection until ziti_close() and
-  // frees it when that is done, so whoever closes it must do so once. JavaScript does, with ziti.close(): this
-  // call reaches it as a client with no data, which ZitiSocket turns into its destroy().
+  // frees it when that is done, so whoever closes it must do so once. JavaScript does, with ziti.close() (see
+  // lib/listen.js): this call reaches it as a client with no data, which ZitiSocket turns into its destroy().
   if (len > 0) {
     /* NOP */
   }

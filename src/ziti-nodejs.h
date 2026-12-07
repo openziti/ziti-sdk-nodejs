@@ -85,7 +85,7 @@ typedef struct ConnAddonData {
   napi_threadsafe_function tsfn_on_write;
   napi_threadsafe_function tsfn_on_service_available;
   struct ConnAddonData *next; // ziti_dial.c: the dialed connections that are still open
-  int64_t handle; // what JavaScript holds for the connection (conn_handle_register), 0 when it has been closed
+  int64_t handle; // what JavaScript holds for the connection (conn_handle_register); whether it is still good is for conn_handle_lookup() to say
 } ConnAddonData;
 
 /**

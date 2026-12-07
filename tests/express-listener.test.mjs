@@ -195,9 +195,36 @@ test("closing one connection leaves the others open", async () => {
     assert.strictEqual(closes(b), 0);
 });
 
+// a client whose accept failed is still the SDK's until it is closed (it is Disconnected, not gone)
+test("a client whose accept failed is closed in Ziti, once, and is not served", async () => {
+    const c = newClient();
+    listener.on_client_connect({ js_arb_data: listener.js_arb_data, client: c, status: -17 });
+    send(c, get("nobody-asked"));
+    await settle();
+    assert.strictEqual(closes(c), 1);
+    assert.deepStrictEqual(answers(c), []);
+    assert.strictEqual(written.get(c), undefined, "nothing is written to it");
+});
+
 // ZitiSocket on its own: what the HTTP server does not reach (it stops using a socket when it sees 'close', which is
 // emitted on the tick after the close)
 const { ZitiSocket } = require("../lib/ziti-socket.js");
+
+// Node's http server looks at both before it writes to a socket
+for (const [how, close] of [
+    ["destroy()", (s) => s.destroy()],
+    ["end()", (s) => s.end()],
+    ["the peer ending", (s) => s.captureData(undefined)],
+]) {
+    test(`a socket is destroyed and not writable once ${how} closed it`, async () => {
+        const s = new ZitiSocket({ client: newClient() });
+        assert.strictEqual(s.destroyed, false);
+        assert.strictEqual(s.writable, true);
+        close(s);
+        assert.strictEqual(s.destroyed, true);
+        assert.strictEqual(s.writable, false);
+    });
+}
 
 test("a socket that was closed is not written to", async () => {
     const s = new ZitiSocket({ client: newClient() });
