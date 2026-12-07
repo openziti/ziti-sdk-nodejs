@@ -7,6 +7,7 @@
 //   GET  /empty  204, no body
 //   GET  /name/<x>  200 {"name":"<x>"}: tells which request an answer belongs to
 //   GET  /bye    200 {"status":"bye"} and the server ends the connection (Connection: close)
+//   GET  /twice  never answered: the server closes the connection, and then closes it again (CLOSED twice)
 //   POST /echo   200, the request body back
 //   GET  /truncated  200 announcing 1000 bytes of body, sends 5, then closes the connection
 //   GET  /stalled    200 announcing 1000 bytes of body, sends 5, and leaves the connection open
@@ -65,6 +66,13 @@ app.get("/name/:name", (req, res) => {
 // the server ends the connection after the answer, as it does for any request that asks for Connection: close
 app.get("/bye", (req, res) => {
     res.set("Connection", "close").json({ status: "bye" });
+});
+// the connection is destroyed (ZitiSocket closes it in Ziti) and closed once more a moment later, as an
+// application that cleans up after itself would
+app.get("/twice", (req, res) => {
+    const client = res.socket.client;
+    res.socket.destroy();
+    setTimeout(() => ziti.close(client), 300);
 });
 // the body is read from the request stream on purpose: express.raw() left req.body undefined here
 // (content-length 15 arrived, the stream itself delivers the bytes) and was not investigated further

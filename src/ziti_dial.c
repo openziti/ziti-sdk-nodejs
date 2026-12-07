@@ -75,6 +75,8 @@ int dial_close(ziti_connection conn) {
   if (conn == NULL) {
     return ziti_close(conn, NULL);
   }
+  // from here on JavaScript's handle is no good: the SDK frees the connection once it has closed it
+  conn_handle_release(conn);
   return ziti_close(conn, is_dialed((ConnAddonData*) ziti_conn_data(conn)) ? on_dial_closed : NULL);
 }
 
@@ -97,11 +99,11 @@ static void CallJs_on_connect(napi_env env, napi_value js_cb, void* context, voi
 
     ZITI_NODEJS_LOG(INFO, "data: %p", data);
 
-    // Convert the ziti_connection to a napi_value.
+    // Convert the handle of the connection to a napi_value.
     if (NULL != data) {
-      // Retrieve the ziti_connection from the item created by the worker thread.
-      ziti_connection conn = *(ziti_connection*)data;
-      status = napi_create_int64(env, (int64_t)conn, &js_conn);
+      // Retrieve the handle from the item created by the worker thread.
+      int64_t handle = *(int64_t*)data;
+      status = napi_create_int64(env, handle, &js_conn);
       if (status != napi_ok) {
         napi_throw_error(env, NULL, "Unable to napi_create_int64");
       }
@@ -252,26 +254,26 @@ void on_connect(ziti_connection conn, int status) {
 
 
   ConnAddonData* addon_data = (ConnAddonData*) ziti_conn_data(conn);
-  ziti_connection* the_conn = NULL;
+  int64_t* the_handle = NULL;
 
   ZITI_NODEJS_LOG(DEBUG, "conn: %p, status: %o, isWebsocket: %o", conn, status, addon_data->isWebsocket);
 
   if (status == ZITI_OK) {
 
-    // Save the 'ziti_connection' to the heap. The JavaScript marshaller (CallJs)
-    // will free this item after having sent it to JavaScript.
-    the_conn = malloc(sizeof(ziti_connection));
-    *the_conn = conn;
+    // Save the handle of the connection (what JavaScript holds for it) to the heap. The JavaScript marshaller
+    // (CallJs) will free this item after having sent it to JavaScript.
+    the_handle = malloc(sizeof(*the_handle));
+    *the_handle = addon_data->handle;
   }
 
-    ZITI_NODEJS_LOG(DEBUG, "the_conn: %p", the_conn);
+    ZITI_NODEJS_LOG(DEBUG, "the_handle: %p", the_handle);
 
   // Initiate the call into the JavaScript callback. 
   // The call into JavaScript will not have happened 
   // when this function returns, but it will be queued.
   nstatus = napi_call_threadsafe_function(
       addon_data->tsfn_on_connect,
-      the_conn,   // Send the ziti_connection over to the JS callback
+      the_handle,   // Send the handle of the connection over to the JS callback
       napi_tsfn_blocking);
     if (nstatus != napi_ok) {
       ZITI_NODEJS_LOG(ERROR, "Unable to napi_call_threadsafe_function");
@@ -403,6 +405,15 @@ napi_value _ziti_dial(napi_env env, const napi_callback_info info) {
   int rc = ziti_conn_init(ztx, &conn, addon_data);
   if (rc != ZITI_OK) {
     napi_throw_error(env, NULL, "failure in 'ziti_conn_init");
+    release_conn_tsfns(addon_data);
+    free(addon_data);
+    return NULL;
+  }
+
+  // JavaScript gets this handle with the connect callback: it is how it refers to the connection from now on
+  addon_data->handle = conn_handle_register(conn);
+  if (addon_data->handle == 0) {
+    napi_throw_error(env, NULL, "Unable to register the connection");
     release_conn_tsfns(addon_data);
     free(addon_data);
     return NULL;

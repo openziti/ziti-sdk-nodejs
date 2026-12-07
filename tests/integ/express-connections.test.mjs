@@ -178,4 +178,26 @@ test.suite("ziti.express connections", () => {
         await settle();
         assert.strictEqual(closedLines(client), 1);
     });
+
+    test("a connection that the server closes a second time is refused and harms nothing", async (t) => {
+        const { dial } = await start(t);
+        const a = await dial();
+        ziti.write(a.conn, Buffer.from("GET /twice HTTP/1.1\r\nHost: test\r\n\r\n"), () => {});
+        // the fixture prints CLOSED for each ziti.close it makes, also for one that the addon refuses
+        const end = Date.now() + WAIT_MS;
+        const closedTwice = () => {
+            const clients = readFileSync(server.logPath, "utf8").split("\n").filter((l) => l.startsWith("CLOSED "));
+            return clients.length >= 2 && clients[0] === clients[1];
+        };
+        while (!closedTwice()) {
+            if (Date.now() > end) assert.fail("the server did not close the same connection twice");
+            await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        await settle();
+        // the server is up, and a connection that is made now is answered
+        const b = await dial();
+        const res = await b.request("/name/after-twice");
+        assert.strictEqual(res.status, 200);
+        assert.deepStrictEqual(JSON.parse(res.body), { name: "after-twice" });
+    });
 });

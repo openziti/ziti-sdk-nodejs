@@ -85,6 +85,7 @@ typedef struct ConnAddonData {
   napi_threadsafe_function tsfn_on_write;
   napi_threadsafe_function tsfn_on_service_available;
   struct ConnAddonData *next; // ziti_dial.c: the dialed connections that are still open
+  int64_t handle; // what JavaScript holds for the connection (conn_handle_register), 0 when it has been closed
 } ConnAddonData;
 
 /**
@@ -218,8 +219,20 @@ extern uv_mutex_t client_pool_lock;
 
 extern void expose_ziti_close(napi_env env, napi_value exports);
 extern void expose_ziti_dial(napi_env env, napi_value exports);
-// ziti_close() for a connection that JavaScript holds: also frees what ziti_dial() allocated for it
+// ziti_close() for a connection that JavaScript holds: also frees what ziti_dial() allocated for it, and
+// takes the connection's handle away (conn_handle_release), so JavaScript cannot use the connection after this
 extern int dial_close(ziti_connection conn);
+
+// conn_handles.c: what JavaScript holds for a connection is a handle (a number that is never handed out twice),
+// not the address of the ziti_connection, which the SDK frees when the connection is closed.
+// A connection gets its handle with conn_handle_register() and loses it with conn_handle_release(), when it is
+// closed; conn_handle_lookup() is NULL for a handle that is not (or no longer) the one of an open connection,
+// conn_handle_of() is 0 for a connection that has none. conn_handles_clear() forgets all of them (shutdown).
+extern int64_t conn_handle_register(ziti_connection conn);
+extern int64_t conn_handle_of(ziti_connection conn);
+extern ziti_connection conn_handle_lookup(int64_t handle);
+extern void conn_handle_release(ziti_connection conn);
+extern void conn_handles_clear(void);
 extern void expose_ziti_enroll(napi_env env, napi_value exports);
 extern void expose_ziti_sdk_version(napi_env env, napi_value exports);
 extern void expose_ziti_init(napi_env env, napi_value exports);

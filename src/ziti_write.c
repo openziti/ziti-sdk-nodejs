@@ -20,7 +20,7 @@ limitations under the License.
 
 // An item that will be generated here and passed into the JavaScript write callback
 typedef struct WriteItem {
-  ziti_connection conn;
+  int64_t handle; // of the connection that was written to (the SDK may have freed the connection by now)
   ssize_t status;
 } WriteItem;
 
@@ -30,6 +30,7 @@ typedef struct WriteItem {
 typedef struct WriteCtx {
   napi_threadsafe_function tsfn_on_write;
   void* chunk;
+  int64_t handle;
 } WriteCtx;
 
 
@@ -63,9 +64,9 @@ static void CallJs_on_write(napi_env env, napi_value js_cb, void* context, void*
       napi_throw_error(env, NULL, "Unable to napi_create_object");
     }
 
-    // obj.conn = conn
-    ZITI_NODEJS_LOG(DEBUG, "conn=%p", item->conn);
-    status = napi_create_int64(env, (int64_t)item->conn, &js_conn);
+    // obj.conn = the handle of the connection
+    ZITI_NODEJS_LOG(DEBUG, "conn=%lld", (long long) item->handle);
+    status = napi_create_int64(env, item->handle, &js_conn);
     if (status != napi_ok) {
       napi_throw_error(env, NULL, "Unable to napi_create_int64");
     }
@@ -119,7 +120,7 @@ static void on_write(ziti_connection conn, ssize_t status, void *ctx) {
   ZITI_NODEJS_LOG(DEBUG, "on_write cb entered: write_ctx: %p", write_ctx);
 
   WriteItem* item = memset(malloc(sizeof(*item)), 0, sizeof(*item));
-  item->conn = conn;
+  item->handle = write_ctx->handle;
   item->status = status;
 
   // Initiate the call into the JavaScript callback. 
@@ -158,13 +159,15 @@ napi_value _ziti_write(napi_env env, const napi_callback_info info) {
     return NULL;
   }
 
-  // Obtain ziti_connection
-  int64_t js_conn;
-  status = napi_get_value_int64(env, args[0], &js_conn);
+  // Obtain the handle of the connection. It is not necessarily the one of an open connection any more: the
+  // application may have closed it (or the addon, when the peer ended it), and the SDK has freed it then.
+  int64_t js_handle = 0;
+  status = napi_get_value_int64(env, args[0], &js_handle);
   if (status != napi_ok) {
-    napi_throw_error(env, NULL, "Failed to get Conn");
+    napi_throw_error(env, "EINVAL", "The connection must be a number");
+    return NULL;
   }
-  ziti_connection conn = (ziti_connection)js_conn;
+  ziti_connection conn = conn_handle_lookup(js_handle);
 
   // Obtain data to write (we expect a Buffer)
   void*  buffer;
@@ -180,6 +183,7 @@ napi_value _ziti_write(napi_env env, const napi_callback_info info) {
 
   WriteCtx* write_ctx = calloc(1, sizeof(*write_ctx));
   write_ctx->chunk = chunk;
+  write_ctx->handle = js_handle;
 
   // Obtain ptr to JS 'write' callback function
   napi_value js_write_cb = args[2];
@@ -220,7 +224,7 @@ napi_value _ziti_write(napi_env env, const napi_callback_info info) {
 
   // Now, call the C-SDK to actually write the data over to the service
   ZITI_NODEJS_LOG(DEBUG, "call ziti_write");
-  int rc = ziti_write(conn, chunk, bufferLength, on_write, write_ctx);
+  int rc = conn != NULL ? ziti_write(conn, chunk, bufferLength, on_write, write_ctx) : ZITI_CONN_CLOSED;
   if (rc != 0) {
     // the SDK will not call on_write: report the failure through it ourselves, which also cleans up
     on_write(conn, rc, write_ctx);

@@ -22,6 +22,7 @@ typedef struct OnClientItem {
 
   int status;
   ziti_connection client;
+  int64_t handle; // what JavaScript holds for the client (conn_handle_register), 0 if it has none
   int64_t js_arb_data;
   char *caller_id;
   uint8_t *app_data;
@@ -81,7 +82,7 @@ static void CallJs_on_listen_client_data(napi_env env, napi_value js_cb, void* c
     }
 
     // js_client_item.client = client
-    napi_create_int64(env, (int64_t)item->client, &js_client);
+    napi_create_int64(env, item->handle, &js_client);
     if (rc != napi_ok) {
       napi_throw_error(env, "EINVAL", "failure to create js_client_item.client");
     }
@@ -134,6 +135,7 @@ static ssize_t on_listen_client_data(ziti_connection client, const uint8_t *data
 
   OnClientItem* item = memset(malloc(sizeof(*item)), 0, sizeof(*item));
   item->client = client;
+  item->handle = conn_handle_of(client);
   item->js_arb_data = addon_data->js_arb_data;
 
   if ((NULL != data) && ((len > 0))) {
@@ -236,7 +238,7 @@ static void CallJs_on_listen_client_connect(napi_env env, napi_value js_cb, void
     }
 
     // js_client_item.client = client
-    napi_create_int64(env, (int64_t)item->client, &js_client);
+    napi_create_int64(env, item->handle, &js_client);
     if (rc != napi_ok) {
       napi_throw_error(env, "EINVAL", "failure to create obj.client");
     }
@@ -274,6 +276,7 @@ static void on_listen_client_connect(ziti_connection client, int status) {
   OnClientItem* item = memset(malloc(sizeof(*item)), 0, sizeof(*item));
   item->status = status;
   item->client = client;
+  item->handle = conn_handle_of(client);
   item->js_arb_data = addon_data->js_arb_data;
 
   // Initiate the call into the JavaScript callback. 
@@ -409,7 +412,7 @@ static void CallJs_on_listen_client(napi_env env, napi_value js_cb, void* contex
     }
 
     // js_client_item.client = client
-    napi_create_int64(env, (int64_t)item->client, &js_client);
+    napi_create_int64(env, item->handle, &js_client);
     if (rc != napi_ok) {
       napi_throw_error(env, "EINVAL", "failure to create obj.client");
     }
@@ -482,10 +485,14 @@ void on_listen_client(ziti_connection serv, ziti_connection client, int status, 
   napi_status nstatus;
 
   ListenAddonData* addon_data = (ListenAddonData*) ziti_conn_data(serv);
+  int64_t handle = 0;
 
   if (status == ZITI_OK) {
 
     ziti_conn_set_data(client, addon_data);
+
+    // JavaScript refers to the client by this handle until the client is closed (see conn_handles.c)
+    handle = conn_handle_register(client);
 
     const char *source_identity = clt_ctx->caller_id;
     if (source_identity != NULL) {
@@ -508,6 +515,7 @@ void on_listen_client(ziti_connection serv, ziti_connection client, int status, 
   item->status = status;
   item->js_arb_data = addon_data->js_arb_data;
   item->client = client;
+  item->handle = handle;
   item->caller_id = strdup(clt_ctx->caller_id);
   if (NULL != clt_ctx->app_data) {
     item->app_data_sz = clt_ctx->app_data_sz;
