@@ -22,6 +22,7 @@ function dialHttp(service) {
     return new Promise((resolve, reject) => {
         let received = Buffer.alloc(0);
         let waiter = null;
+        let closed = false;
 
         // the first complete response in what has come back so far, taken out of it; null when there is none yet
         const takeResponse = () => {
@@ -66,7 +67,13 @@ function dialHttp(service) {
                             }
                         });
                     }),
-                    close: () => ziti.close(conn),
+                    // once: the SDK frees a connection when it is closed, a second ziti.close() then works on memory
+                    // that is gone (and corrupted the next test's connection, which failed to dial)
+                    close: () => {
+                        if (closed) return;
+                        closed = true;
+                        ziti.close(conn);
+                    },
                 });
             },
             (chunk) => {
@@ -139,5 +146,36 @@ test.suite("ziti.express connections", () => {
         const res = await b.request("/name/after-a-closed");
         assert.strictEqual(res.status, 200);
         assert.deepStrictEqual(JSON.parse(res.body), { name: "after-a-closed" });
+    });
+
+    // The SDK keeps a connection that its peer closed until the application closes it, and frees it when it is
+    // closed, so the server has to close each of its connections once (the fixture prints a CLOSED line for every
+    // close). Not twice: the second one would be on memory that is gone.
+    const closedLines = (client) =>
+        readFileSync(server.logPath, "utf8").split("\n").filter((line) => line === `CLOSED ${client}`).length;
+    // long enough for a second close to have shown up
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 1000));
+
+    test("a connection that the client ended is closed by the server, once", async (t) => {
+        const { dial } = await start(t);
+        const a = await dial();
+        await a.request("/name/first");
+        a.close();
+        await serverPrinted(server, /^ENDED \d+$/m);
+        const client = /^ENDED (\d+)$/m.exec(readFileSync(server.logPath, "utf8"))[1];
+        await serverPrinted(server, new RegExp(`^CLOSED ${client}$`, "m"));
+        await settle();
+        assert.strictEqual(closedLines(client), 1);
+    });
+
+    test("a connection that the server ended is closed by the server, once", async (t) => {
+        const { dial } = await start(t);
+        const a = await dial();
+        const res = await a.request("/bye");
+        assert.deepStrictEqual(JSON.parse(res.body), { status: "bye" });
+        await serverPrinted(server, /^CLOSED \d+$/m);
+        const client = /^CLOSED (\d+)$/m.exec(readFileSync(server.logPath, "utf8"))[1];
+        await settle();
+        assert.strictEqual(closedLines(client), 1);
     });
 });

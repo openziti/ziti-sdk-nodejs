@@ -1,10 +1,12 @@
 // Express app bound to a Ziti service with ziti.express.
 // Usage: node http-server.mjs <identity.json> <service>
 // Prints READY on its own line once the service is bound (the launcher in ../helpers/servers.mjs waits for it),
-// and `ENDED <client>` each time a connection to it has ended and the listener has dealt with that.
+// `ENDED <client>` each time a connection to it has ended and the listener has dealt with that, and
+// `CLOSED <client>` each time it closes a connection in Ziti (once for every connection, the SDK frees it then).
 //   GET  /       200 {"status":"OK"}
 //   GET  /empty  204, no body
 //   GET  /name/<x>  200 {"name":"<x>"}: tells which request an answer belongs to
+//   GET  /bye    200 {"status":"bye"} and the server ends the connection (Connection: close)
 //   POST /echo   200, the request body back
 //   GET  /truncated  200 announcing 1000 bytes of body, sends 5, then closes the connection
 //   GET  /stalled    200 announcing 1000 bytes of body, sends 5, and leaves the connection open
@@ -41,6 +43,15 @@ ziti.ziti_listen = (serviceName, jsArbData, onListen, onClient, onClientConnect,
         if (!obj.app_data?.length) console.log(`ENDED ${obj.client}`);
     });
 
+// the SDK keeps a connection until it is closed and frees it then: a test that wants to know that the server
+// closed a connection, and how often, waits for and counts these lines
+const zitiClose = ziti.ziti_close;
+ziti.ziti_close = (conn) => {
+    const rc = zitiClose(conn);
+    console.log(`CLOSED ${conn}`);
+    return rc;
+};
+
 const app = ziti.express(express, service);
 app.get("/", (req, res) => {
     res.json({ status: "OK" });
@@ -50,6 +61,10 @@ app.get("/empty", (req, res) => {
 });
 app.get("/name/:name", (req, res) => {
     res.json({ name: req.params.name });
+});
+// the server ends the connection after the answer, as it does for any request that asks for Connection: close
+app.get("/bye", (req, res) => {
+    res.set("Connection", "close").json({ status: "bye" });
 });
 // the body is read from the request stream on purpose: express.raw() left req.body undefined here
 // (content-length 15 arrived, the stream itself delivers the bytes) and was not investigated further
@@ -62,12 +77,11 @@ app.post("/echo", (req, res) => {
 });
 
 // the response ends short of its Content-Length: the client sees the connection die in the middle of the body.
-// The close comes a moment after the write so that the bytes are on their way first. ZitiSocket.destroy() does
-// nothing, so the Ziti connection is closed directly (res.socket.client is the handle ziti.listen gave us).
+// The close comes a moment after the write so that the bytes are on their way first.
 app.get("/truncated", (req, res) => {
     res.writeHead(200, { "Content-Length": 1000 });
     res.write("hello");
-    setTimeout(() => ziti.close(res.socket.client), 50);
+    setTimeout(() => res.socket.destroy(), 50);
 });
 // the body starts and then stalls: the connection stays open
 app.get("/stalled", (req, res) => {
