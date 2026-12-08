@@ -8,8 +8,12 @@ import assert from "node:assert";
 import { setupNetwork } from "./helpers/ziti-cli.mjs";
 import { startServer } from "./helpers/servers.mjs";
 
+// Windows has no SIGTERM: stopping a process there ends it at once, without running its handler, so the fixture
+// would never shut Ziti down. The code that is tested is not platform specific.
+const skip = process.platform === "win32" && "Windows ends a process on SIGTERM without running its handler";
+
 for (const script of ["echo-server.mjs", "http-server.mjs"]) {
-    test(`${script} exits cleanly when it is shut down while it listens`, async (t) => {
+    test(`${script} exits cleanly when it is shut down while it listens`, { skip }, async (t) => {
         const net = await setupNetwork(t.name);
         const server = await startServer(script, net, { env: { FIXTURE_SHUTDOWN_WAIT_MS: "1000" } });
         const { code, signal } = await server.stop();
