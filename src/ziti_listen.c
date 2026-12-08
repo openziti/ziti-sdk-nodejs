@@ -493,6 +493,12 @@ void on_listen_client(ziti_connection serv, ziti_connection client, int status, 
 
     // JavaScript refers to the client by this handle until the client is closed (see conn_handles.c)
     handle = conn_handle_register(client);
+    if (handle == 0) {
+      // JavaScript could never close a client that has no handle: turn it away
+      ZITI_NODEJS_LOG(ERROR, "on_listen_client: unable to register the client, rejecting it");
+      ziti_close(client, NULL);
+      return;
+    }
 
     const char *source_identity = clt_ctx->caller_id;
     if (source_identity != NULL) {
@@ -516,8 +522,12 @@ void on_listen_client(ziti_connection serv, ziti_connection client, int status, 
   item->js_arb_data = addon_data->js_arb_data;
   item->client = client;
   item->handle = handle;
-  item->caller_id = strdup(clt_ctx->caller_id);
-  if (NULL != clt_ctx->app_data) {
+  // The SDK reports an error on the listener (ZITI_DISABLED when Ziti shuts down, for one) with no client and no
+  // context, and a client that did not send a caller id has none.
+  if (NULL != clt_ctx && NULL != clt_ctx->caller_id) {
+    item->caller_id = strdup(clt_ctx->caller_id);
+  }
+  if (NULL != clt_ctx && NULL != clt_ctx->app_data) {
     item->app_data_sz = clt_ctx->app_data_sz;
     item->app_data = calloc(1, clt_ctx->app_data_sz + 1);
     memcpy((void*)item->app_data, clt_ctx->app_data, clt_ctx->app_data_sz);

@@ -24,24 +24,26 @@ function logTail(logPath, lines = 40) {
  *
  * @param {"echo-server.mjs" | "http-server.mjs"} script
  * @param {import("./ziti-cli.mjs").Network} net
- * @param {{ readyTimeoutMs?: number, killTimeoutMs?: number }} [opts]
- * @returns {Promise<{ logPath: string, stop(): Promise<void> }>}
+ * @param {{ readyTimeoutMs?: number, killTimeoutMs?: number, env?: Record<string, string> }} [opts]
+ *   env: more environment variables for the server process
+ * @returns {Promise<{ logPath: string, stop(): Promise<{ code: number | null, signal: string | null }> }>}
+ *   stop() sends SIGTERM and resolves with how the process ended
  */
-export async function startServer(script, net, { readyTimeoutMs = 20000, killTimeoutMs = 10000 } = {}) {
+export async function startServer(script, net, { readyTimeoutMs = 20000, killTimeoutMs = 10000, env = {} } = {}) {
     const logPath = path.join(net.dir, `${script}.log`);
     writeFileSync(logPath, "");
     const proc = spawn(process.execPath, [path.join(serversDir, script), net.server.identity, net.service], {
-        env: { ...process.env, ZITI_LOG: "5" },
+        env: { ...process.env, ZITI_LOG: "5", ...env },
         stdio: ["ignore", "pipe", "pipe"],
     });
 
     const exited = () => proc.exitCode !== null || proc.signalCode !== null;
     const stop = () => new Promise((resolve) => {
-        if (exited()) return resolve();
+        if (exited()) return resolve({ code: proc.exitCode, signal: proc.signalCode });
         const killer = setTimeout(() => proc.kill("SIGKILL"), killTimeoutMs);
-        proc.once("exit", () => {
+        proc.once("exit", (code, signal) => {
             clearTimeout(killer);
-            resolve();
+            resolve({ code, signal });
         });
         proc.kill("SIGTERM");
     });

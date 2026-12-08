@@ -414,6 +414,9 @@ napi_value _ziti_dial(napi_env env, const napi_callback_info info) {
   addon_data->handle = conn_handle_register(conn);
   if (addon_data->handle == 0) {
     napi_throw_error(env, NULL, "Unable to register the connection");
+    // the SDK keeps the connection until it is closed, and its data is about to be freed
+    ziti_conn_set_data(conn, NULL);
+    ziti_close(conn, NULL);
     release_conn_tsfns(addon_data);
     free(addon_data);
     return NULL;
