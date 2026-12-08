@@ -489,6 +489,9 @@ static napi_value ztx_shutdown(napi_env env, napi_callback_info info) {
         ziti_context local_ztx = ztx;
         ztx = NULL;
 
+        // the connections of the context go with it: no handle of them is good any more
+        conn_handles_clear();
+
         AddonData *addon_data = (AddonData*)ziti_app_ctx(local_ztx);
         if (addon_data) {
             if (addon_data->tsfn) {

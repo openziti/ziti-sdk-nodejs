@@ -4,7 +4,7 @@ OpenZiti SDK for Node.js
 
 
 * [@openziti/ziti-sdk-nodejs](#module_@openziti/ziti-sdk-nodejs)
-    * [~close(conn)](#module_@openziti/ziti-sdk-nodejs..close) ⇒ <code>void</code>
+    * [~close(conn)](#module_@openziti/ziti-sdk-nodejs..close) ⇒ <code>number</code>
     * [~dial(serviceName, isWebSocket, onConnect, onData)](#module_@openziti/ziti-sdk-nodejs..dial) ⇒ <code>void</code>
     * [~express(express, serviceName)](#module_@openziti/ziti-sdk-nodejs..express) ⇒ <code>\*</code>
     * [~httpRequest(serviceName, schemeHostPort, method, path, headers, onRequest, onResponse, onResponseData)](#module_@openziti/ziti-sdk-nodejs..httpRequest) ⇒ <code>void</code>
@@ -25,11 +25,12 @@ OpenZiti SDK for Node.js
 
 <a name="module_@openziti/ziti-sdk-nodejs..close"></a>
 
-### @openziti/ziti-sdk-nodejs~close(conn) ⇒ <code>void</code>
-Close a Ziti connection.
+### @openziti/ziti-sdk-nodejs~close(conn) ⇒ <code>number</code>
+Close a Ziti connection. A connection is closed once: the handle is no good afterwards (also when the addon
+closed the connection because the peer ended it), and closing it again is refused.
 
 **Kind**: inner method of [<code>@openziti/ziti-sdk-nodejs</code>](#module_@openziti/ziti-sdk-nodejs)  
-**Returns**: <code>void</code> - No return value.  
+**Returns**: <code>number</code> - 0 when the connection was closed, a negative error code when it was closed already.  
 
 | Param | Type | Description |
 | --- | --- | --- |

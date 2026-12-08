@@ -11,6 +11,7 @@ const require = createRequire(import.meta.url);
 // CI runs the unit tests without installing the dev dependencies, and the listener does not depend on it
 // (tests/integ/express-connections.test.mjs covers a real Express app over a real network).
 const written = new Map(); // client handle -> the Buffers written to that client
+const events = []; // every write to and close of a client, in order: { type: "write" | "close", conn }
 let listener = null; // what ziti.ziti_listen was given
 globalThis.ziti = {
     ziti_listen(service, js_arb_data, on_listen, on_client, on_client_connect, on_client_data) {
@@ -20,17 +21,29 @@ globalThis.ziti = {
     ziti_write(conn, buf, cb) {
         if (!written.has(conn)) written.set(conn, []);
         written.get(conn).push(Buffer.from(buf));
+        events.push({ type: "write", conn });
         if (cb) cb({ conn, status: buf.length });
+    },
+    // the SDK frees a connection once it is closed, so it must be closed once and not used after that
+    ziti_close(conn) {
+        events.push({ type: "close", conn });
     },
 };
 
 const { express: zitiExpress } = require("../lib/express.js");
 
 // all that ziti.express asks of `express` is a function that returns a request handler: it puts its own `listen`
-// on it. This one answers GET /<name> with {"path":"<name>"}
+// on it. This one answers GET /<name> with {"path":"<name>"}, except that
+//   /destroy  destroys the connection instead of answering
+//   /late     answers 30 ms later
 const handler = (req, res) => {
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ path: req.url.slice(1) }));
+    if (req.url === "/destroy") return req.socket.destroy();
+    const answer = () => {
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ path: req.url.slice(1) }));
+    };
+    if (req.url === "/late") return setTimeout(answer, 30);
+    answer();
 };
 const app = zitiExpress(() => handler, "listener-test");
 app.listen(0, () => {});
@@ -39,6 +52,8 @@ let lastClient = 0;
 const newClient = () => ++lastClient;
 
 const get = (name) => Buffer.from(`GET /${name} HTTP/1.1\r\nHost: test\r\n\r\n`);
+// a request after which the server ends the connection
+const getAndClose = (name) => Buffer.from(`GET /${name} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n`);
 const connect = (client) =>
     listener.on_client_connect({ js_arb_data: listener.js_arb_data, client, status: 0 });
 const send = (client, buf) =>
@@ -49,6 +64,13 @@ const end = (client) => send(client, undefined);
 // the names in the JSON bodies written to a client so far, in order
 const answers = (client) =>
     [...Buffer.concat(written.get(client) ?? []).toString().matchAll(/\{"path":"([^"]*)"\}/g)].map((m) => m[1]);
+
+// how many times the client was closed in Ziti, and the position in `events` of its first close and last write
+const closes = (client) => events.filter((e) => e.type === "close" && e.conn === client).length;
+const firstClose = (client) => events.findIndex((e) => e.type === "close" && e.conn === client);
+const lastWrite = (client) => events.findLastIndex((e) => e.type === "write" && e.conn === client);
+// time for what is queued (events are emitted on the next tick, the late answer comes after 30 ms)
+const settle = (ms = 60) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function answered(client, count) {
     const deadline = Date.now() + 2000;
@@ -107,4 +129,142 @@ test("data arriving after a connection ended is dropped, not served on another c
     await answered(b, 1);
     assert.deepStrictEqual(answers(b), ["for-b"]);
     assert.deepStrictEqual(answers(a), []);
+});
+
+// A client that is not closed stays in the SDK for ever (it frees one only after ziti_close), and the SDK frees
+// it when it is closed, so every client is closed exactly once and not written to after that.
+
+test("a connection the peer ended is closed in Ziti, once", async () => {
+    const c = newClient();
+    connect(c);
+    send(c, get("first"));
+    await answered(c, 1);
+    end(c);
+    end(c); // the SDK reports the end of the peer twice: its EOF, then that the connection is closed
+    await settle();
+    assert.strictEqual(closes(c), 1);
+});
+
+test("a connection the app ends is closed in Ziti once its answer is written, and not again when the peer ends", async () => {
+    const c = newClient();
+    connect(c);
+    send(c, getAndClose("bye"));
+    await answered(c, 1);
+    await settle();
+    assert.strictEqual(closes(c), 1);
+    assert.ok(firstClose(c) > lastWrite(c), "the answer is written before the connection is closed");
+    end(c);
+    await settle();
+    assert.strictEqual(closes(c), 1);
+});
+
+test("a connection the app destroys is closed in Ziti, once, and ignores the peer after that", async () => {
+    const c = newClient();
+    connect(c);
+    send(c, get("destroy"));
+    await settle();
+    assert.strictEqual(closes(c), 1);
+    end(c);
+    send(c, get("too-late"));
+    await settle();
+    assert.strictEqual(closes(c), 1);
+    assert.strictEqual(written.get(c), undefined, "nothing is written to it");
+});
+
+test("an answer that is ready after its connection closed is not written to the closed connection", async () => {
+    const c = newClient();
+    connect(c);
+    send(c, get("late"));
+    end(c);
+    await settle(150);
+    assert.strictEqual(closes(c), 1);
+    assert.strictEqual(written.get(c), undefined, "the closed connection is not written to");
+});
+
+test("closing one connection leaves the others open", async () => {
+    const a = newClient();
+    const b = newClient();
+    connect(a);
+    connect(b);
+    end(a);
+    await settle();
+    assert.strictEqual(closes(a), 1);
+    assert.strictEqual(closes(b), 0);
+    send(b, get("for-b"));
+    await answered(b, 1);
+    assert.strictEqual(closes(b), 0);
+});
+
+// a client whose accept failed is still the SDK's until it is closed (it is Disconnected, not gone)
+test("a client whose accept failed is closed in Ziti, once, and is not served", async () => {
+    const c = newClient();
+    listener.on_client_connect({ js_arb_data: listener.js_arb_data, client: c, status: -17 });
+    send(c, get("nobody-asked"));
+    await settle();
+    assert.strictEqual(closes(c), 1);
+    assert.deepStrictEqual(answers(c), []);
+    assert.strictEqual(written.get(c), undefined, "nothing is written to it");
+});
+
+// ZitiSocket on its own: what the HTTP server does not reach (it stops using a socket when it sees 'close', which is
+// emitted on the tick after the close)
+const { ZitiSocket } = require("../lib/ziti-socket.js");
+
+// Node's http server looks at both before it writes to a socket
+for (const [how, close] of [
+    ["destroy()", (s) => s.destroy()],
+    ["end()", (s) => s.end()],
+    ["the peer ending", (s) => s.captureData(undefined)],
+]) {
+    test(`a socket is destroyed and not writable once ${how} closed it`, async () => {
+        const s = new ZitiSocket({ client: newClient() });
+        assert.strictEqual(s.destroyed, false);
+        assert.strictEqual(s.writable, true);
+        close(s);
+        assert.strictEqual(s.destroyed, true);
+        assert.strictEqual(s.writable, false);
+    });
+}
+
+test("a socket that was closed is not written to", async () => {
+    const s = new ZitiSocket({ client: newClient() });
+    s.destroy();
+    let called = false;
+    await s.write("late", "utf8", () => (called = true));
+    assert.strictEqual(written.get(s.client), undefined);
+    assert.ok(called, "the write still completes");
+});
+
+test("end() writes what it is given and then closes the connection, once", async () => {
+    const s = new ZitiSocket({ client: newClient() });
+    let ended = false;
+    s.end("bye", "utf8", () => (ended = true));
+    s.end();
+    s.destroy();
+    await settle();
+    assert.strictEqual(Buffer.concat(written.get(s.client)).toString(), "bye");
+    assert.strictEqual(closes(s.client), 1);
+    assert.ok(firstClose(s.client) > lastWrite(s.client), "written before it is closed");
+    assert.ok(ended, "the callback of end() runs");
+});
+
+test("a socket emits 'close' once, however it ends", async () => {
+    const s = new ZitiSocket({ client: newClient() });
+    let count = 0;
+    s.on("close", () => count++);
+    s.captureData(undefined);
+    s.captureData(undefined);
+    s.destroy();
+    s.end();
+    await settle();
+    assert.strictEqual(count, 1);
+    assert.strictEqual(closes(s.client), 1);
+});
+
+// the native ziti.close does not check what it is given: without a handle it would work on garbage
+test("a socket that has no Ziti connection is destroyed without closing anything in Ziti", async () => {
+    const s = new ZitiSocket();
+    s.destroy();
+    await settle();
+    assert.ok(!events.some((e) => e.type === "close" && e.conn === undefined));
 });

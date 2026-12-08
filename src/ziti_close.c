@@ -37,19 +37,28 @@ napi_value _ziti_close(napi_env env, const napi_callback_info info) {
     return NULL;
   }
 
-    // Obtain ziti_connection
-  int64_t js_conn;
-  status = napi_get_value_int64(env, args[0], &js_conn);
+  // Obtain the handle of the connection
+  int64_t js_handle = 0;
+  status = napi_get_value_int64(env, args[0], &js_handle);
   if (status != napi_ok) {
-    napi_throw_error(env, NULL, "Failed to get Conn");
+    napi_throw_error(env, "EINVAL", "The connection must be a number");
+    return NULL;
   }
-  ziti_connection conn = (ziti_connection)js_conn;
 
-  // Now, call the C-SDK to close the connection
-  ZITI_NODEJS_LOG(DEBUG, "calling ziti_close for conn=%p", conn);
-  dial_close(conn);
+  // A handle that is not the one of an open connection is refused: the connection is closed already (by the
+  // application, or by the addon when the peer ended it) and the SDK has freed it.
+  int32_t rc = ZITI_CONN_CLOSED;
+  ziti_connection conn = conn_handle_lookup(js_handle);
+  if (conn != NULL) {
+    // Now, call the C-SDK to close the connection
+    ZITI_NODEJS_LOG(DEBUG, "calling ziti_close for conn=%p", conn);
+    dial_close(conn);
+    rc = 0;
+  } else {
+    ZITI_NODEJS_LOG(DEBUG, "ziti_close: handle %lld is not an open connection", (long long) js_handle);
+  }
 
-  status = napi_create_int32(env, 0, &jsRetval);
+  status = napi_create_int32(env, rc, &jsRetval);
   if (status != napi_ok) {
     napi_throw_error(env, NULL, "Unable to create return value");
   }

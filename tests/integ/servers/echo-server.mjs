@@ -10,9 +10,13 @@ if (!identity || !service) {
 }
 
 ziti.setLogLevel(Number(process.env.ZITI_LOG ?? 3));
+// what Ziti sets off on a shutdown reaches the addon through this process's event loop, so a test that wants to see
+// it gives the process some time (FIXTURE_SHUTDOWN_WAIT_MS) before it exits; otherwise it exits at once
+const shutdownWaitMs = Number(process.env.FIXTURE_SHUTDOWN_WAIT_MS ?? 0);
 process.on("SIGTERM", () => {
     ziti.ziti_shutdown();
-    process.exit(0);
+    if (shutdownWaitMs > 0) setTimeout(() => process.exit(0), shutdownWaitMs);
+    else process.exit(0);
 });
 
 try {
