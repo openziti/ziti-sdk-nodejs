@@ -35,7 +35,7 @@ jobs:
       oldest: ${{ steps.read.outputs.oldest }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           sparse-checkout: .github/node-versions.json
           sparse-checkout-cone-mode: false
@@ -133,7 +133,7 @@ jobs:
       run: echo "date=$(date)" >> $GITHUB_OUTPUT
 
     - name: Install CMake/Ninja
-      uses: lukka/get-cmake@v4.3.4
+      uses: lukka/get-cmake@v4.5.1
 
     - name: Run VCPKG
       uses: lukka/run-vcpkg@v11
