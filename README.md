@@ -213,6 +213,33 @@ const ziti_write = (conn, data) => {
 })();
 ```
 
+CJS example (server-side ExpressJS)
+
+`require` returns the SDK itself, so there is no `.default`. CommonJS has no top-level `await`, so the code
+that waits for `ziti.init` goes in an async function.
+``` js
+const ziti = require('@openziti/ziti-sdk-nodejs');
+const express = require('express');
+
+(async () => {
+
+    // Authenticate ourselves onto the Ziti network
+    await ziti.init(LOCATION_OF_IDENTITY_FILE);
+
+    // The only Ziti-specific line: the app is served on a Ziti service instead of a TCP port
+    let app = ziti.express( express, zitiServiceName );
+
+    // Existing routing, middleware, etc. stay as they are
+    app.get('/', (req, res) => {
+        res.send('Hello from a dark web server!');
+    });
+
+    app.listen(ignored, function() { ... });
+
+})();
+```
+A runnable version is in [samples/express-server.cjs](samples/express-server.cjs).
+
 # API Reference
 For doc concerning API's contained in this SDK, you may be interested in this
 [SDK API Reference](API_REFERENCE.md)
