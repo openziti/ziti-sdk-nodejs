@@ -15,7 +15,7 @@ const events = []; // every write to and close of a client, in order: { type: "w
 let listener = null; // what ziti.ziti_listen was given
 globalThis.ziti = {
     ziti_listen(service, js_arb_data, on_listen, on_client, on_client_connect, on_client_data) {
-        listener = { js_arb_data, on_client_connect, on_client_data };
+        listener = { js_arb_data, on_client, on_client_connect, on_client_data };
         on_listen(0);
     },
     ziti_write(conn, buf, cb) {
@@ -36,8 +36,10 @@ const { express: zitiExpress } = require("../lib/express.js");
 // on it. This one answers GET /<name> with {"path":"<name>"}, except that
 //   /destroy  destroys the connection instead of answering
 //   /late     answers 30 ms later
+//   /whoami   answers {"callerId":"<the identity of the caller>"}, null when it has none
 const handler = (req, res) => {
     if (req.url === "/destroy") return req.socket.destroy();
+    if (req.url === "/whoami") return res.end(JSON.stringify({ callerId: req.socket.callerId ?? null }));
     const answer = () => {
         res.setHeader("Content-Type", "application/json");
         res.end(JSON.stringify({ path: req.url.slice(1) }));
@@ -61,6 +63,11 @@ const send = (client, buf) =>
 // what the SDK reports when the peer is gone: the client with no data
 const end = (client) => send(client, undefined);
 
+// what the SDK reports when a client arrives, before the accept finishes (`on_client_connect`): who it is.
+// `clt_ctx` is what the addon builds from the SDK's client context; null leaves it out
+const incoming = (client, callerId, status = 0, clt_ctx = { caller_id: callerId }) =>
+    listener.on_client({ js_arb_data: listener.js_arb_data, client, status, clt_ctx });
+
 // the names in the JSON bodies written to a client so far, in order
 const answers = (client) =>
     [...Buffer.concat(written.get(client) ?? []).toString().matchAll(/\{"path":"([^"]*)"\}/g)].map((m) => m[1]);
@@ -77,6 +84,21 @@ async function answered(client, count) {
     while (answers(client).length < count) {
         if (Date.now() > deadline) {
             assert.fail(`client ${client} was never sent answer ${count}; got ${JSON.stringify(answers(client))}`);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+}
+
+// the callerId (a string, or null for none) that each /whoami request on a client was answered with, in order
+const callersSeen = (client) =>
+    [...Buffer.concat(written.get(client) ?? []).toString().matchAll(/\{"callerId":(null|"[^"]*")\}/g)].map((m) =>
+        JSON.parse(m[1]));
+
+async function seen(client, count) {
+    const deadline = Date.now() + 2000;
+    while (callersSeen(client).length < count) {
+        if (Date.now() > deadline) {
+            assert.fail(`client ${client} was never sent /whoami answer ${count}; got ${JSON.stringify(callersSeen(client))}`);
         }
         await new Promise((resolve) => setTimeout(resolve, 5));
     }
@@ -206,6 +228,128 @@ test("a client whose accept failed is closed in Ziti, once, and is not served", 
     assert.strictEqual(written.get(c), undefined, "nothing is written to it");
 });
 
+// Who is calling: the addon reports the identity of a client in `on_client`, before the accept finishes
+// (`on_client_connect`), and a handler reads it from req.socket.callerId.
+
+test("a handler sees the caller's identity on every request of the connection", async () => {
+    const c = newClient();
+    incoming(c, "alice");
+    connect(c);
+    send(c, get("whoami"));
+    await seen(c, 1);
+    send(c, get("whoami"));
+    await seen(c, 2);
+    assert.deepStrictEqual(callersSeen(c), ["alice", "alice"]);
+});
+
+test("each of two open connections sees its own caller", async () => {
+    const a = newClient();
+    const b = newClient();
+    incoming(a, "alice");
+    incoming(b, "bob");
+    connect(b); // not in the order they arrived, on purpose
+    connect(a);
+    send(a, get("whoami"));
+    send(b, get("whoami"));
+    await seen(a, 1);
+    await seen(b, 1);
+    assert.deepStrictEqual(callersSeen(a), ["alice"]);
+    assert.deepStrictEqual(callersSeen(b), ["bob"]);
+});
+
+test("a client that has no identity has no callerId", async () => {
+    const c = newClient();
+    incoming(c, undefined);
+    connect(c);
+    send(c, get("whoami"));
+    await seen(c, 1);
+    assert.deepStrictEqual(callersSeen(c), [null]);
+});
+
+// a dialer that sent no identity can be reported with an empty one: that is no identity either
+test("an empty identity counts as no identity", async () => {
+    const c = newClient();
+    incoming(c, "");
+    connect(c);
+    send(c, get("whoami"));
+    await seen(c, 1);
+    assert.deepStrictEqual(callersSeen(c), [null]);
+});
+
+test("the identity reaches the socket when the accept finished before it was reported", async () => {
+    const c = newClient();
+    connect(c);
+    incoming(c, "carol");
+    send(c, get("whoami"));
+    await seen(c, 1);
+    assert.deepStrictEqual(callersSeen(c), ["carol"]);
+});
+
+// The addon never hands out a handle twice (src/conn_handles.c), but this fake can: connecting a second time under
+// the same handle is a synthetic way to see whether anything was left behind for it.
+test("an identity of an ended connection is not left behind for another one", async () => {
+    const c = newClient();
+    incoming(c, "dave");
+    connect(c);
+    end(c);
+    await settle();
+    connect(c); // synthetic: the same handle again, with nobody reported behind it
+    send(c, get("whoami"));
+    await seen(c, 1);
+    assert.deepStrictEqual(callersSeen(c), [null]);
+});
+
+test("an identity is not kept after the accept failed", async () => {
+    const c = newClient();
+    incoming(c, "erin");
+    listener.on_client_connect({ js_arb_data: listener.js_arb_data, client: c, status: -17 });
+    await settle();
+    connect(c); // synthetic: the same handle again, with nobody reported behind it
+    send(c, get("whoami"));
+    await seen(c, 1);
+    assert.deepStrictEqual(callersSeen(c), [null]);
+});
+
+// the SDK can report that the accept failed before it reports who the client is; nothing will take that report
+test("a caller reported after its accept failed is dropped", async () => {
+    const c = newClient();
+    listener.on_client_connect({ js_arb_data: listener.js_arb_data, client: c, status: -17 });
+    incoming(c, "grace");
+    connect(c); // synthetic (the addon never reuses a handle): a late report that was kept would be given to this one
+    send(c, get("whoami"));
+    await seen(c, 1);
+    assert.deepStrictEqual(callersSeen(c), [null]);
+});
+
+// a failed accept only waits for a report that has not come yet (the handle is used again on purpose, as above:
+// the addon never reuses one, this only shows what a failed accept left behind)
+test("a failed accept after the caller was reported does not swallow the next report", async () => {
+    const c = newClient();
+    incoming(c, undefined);
+    listener.on_client_connect({ js_arb_data: listener.js_arb_data, client: c, status: -17 });
+    incoming(c, "heidi");
+    connect(c);
+    send(c, get("whoami"));
+    await seen(c, 1);
+    assert.deepStrictEqual(callersSeen(c), ["heidi"]);
+});
+
+test("a client that was reported with a failure or without a context is ignored", async () => {
+    const failed = newClient();
+    incoming(failed, "frank", -5);
+    connect(failed);
+    send(failed, get("whoami"));
+    await seen(failed, 1);
+    assert.deepStrictEqual(callersSeen(failed), [null]);
+
+    const bare = newClient();
+    assert.doesNotThrow(() => incoming(bare, undefined, 0, null));
+    connect(bare);
+    send(bare, get("whoami"));
+    await seen(bare, 1);
+    assert.deepStrictEqual(callersSeen(bare), [null]);
+});
+
 // ZitiSocket on its own: what the HTTP server does not reach (it stops using a socket when it sees 'close', which is
 // emitted on the tick after the close)
 const { ZitiSocket } = require("../lib/ziti-socket.js");
@@ -267,4 +411,10 @@ test("a socket that has no Ziti connection is destroyed without closing anything
     s.destroy();
     await settle();
     assert.ok(!events.some((e) => e.type === "close" && e.conn === undefined));
+});
+
+test("a socket has the callerId it is given, and none otherwise", () => {
+    assert.strictEqual(new ZitiSocket().callerId, undefined);
+    assert.strictEqual(new ZitiSocket({ client: newClient() }).callerId, undefined);
+    assert.strictEqual(new ZitiSocket({ client: newClient(), callerId: "x" }).callerId, "x");
 });

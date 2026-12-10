@@ -136,6 +136,15 @@ test.suite("ziti.express connections", () => {
         assert.deepStrictEqual(JSON.parse(forB.body), { name: "for-b" });
     });
 
+    test("a handler sees the identity that dialed", async (t) => {
+        const { net, dial } = await start(t);
+        const c = await dial();
+        const res = await c.request("/whoami");
+        assert.strictEqual(res.status, 200);
+        // the dialing identity, not the one that hosts the service
+        assert.deepStrictEqual(JSON.parse(res.body), { callerId: net.client.name });
+    });
+
     test("a connection ending does not break another one that is open", async (t) => {
         const { dial } = await start(t);
         const a = await dial();

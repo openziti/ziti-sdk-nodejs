@@ -149,6 +149,16 @@ No malicious actors can see your dark web server, and thus, no malicious actors 
 */
 ```
 
+Who is calling: in a handler, `req.socket.callerId` is the name of the Ziti identity that the dialing client's SDK
+reports for itself, or `undefined` when it reports none. It does not come from the HTTP request, so HTTP headers
+cannot change it, but Ziti passes it on as the dialer sent it: use it for logging and attribution, not to
+authorize requests.
+``` js
+app.get('/whoami', (req, res) => {
+    res.json({ identity: req.socket.callerId });
+});
+```
+
 CJS example (client-side)
 ``` js
 var ziti = require('@openziti/ziti-sdk-nodejs');
@@ -259,7 +269,7 @@ build first (`npm run build`).
 ## Integration tests
 
 `npm run test:integ` runs `tests/integ/*.test.mjs` against a real Ziti network: enrolling an identity, dialing and
-binding a service (echo), and `httpRequest` and several open connections against an Express app served over Ziti with `ziti.express`.
+binding a service (echo), and `httpRequest`, and several open connections and the caller's identity against an Express app served over Ziti with `ziti.express`.
 
 What you need:
 
