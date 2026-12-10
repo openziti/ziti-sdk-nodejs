@@ -6,6 +6,7 @@
 //   GET  /       200 {"status":"OK"}
 //   GET  /empty  204, no body
 //   GET  /name/<x>  200 {"name":"<x>"}: tells which request an answer belongs to
+//   GET  /whoami    200 {"callerId":"<the identity that dialed>"}, null when the SDK reports none
 //   GET  /bye    200 {"status":"bye"} and the server ends the connection (Connection: close)
 //   GET  /twice  never answered: the server closes the connection, and then closes it again (CLOSED twice)
 //   POST /echo   200, the request body back
@@ -66,6 +67,10 @@ app.get("/empty", (req, res) => {
 });
 app.get("/name/:name", (req, res) => {
     res.json({ name: req.params.name });
+});
+// who is calling: the identity the SDK reports for the connection's dialer
+app.get("/whoami", (req, res) => {
+    res.json({ callerId: req.socket.callerId ?? null });
 });
 // the server ends the connection after the answer, as it does for any request that asks for Connection: close
 app.get("/bye", (req, res) => {

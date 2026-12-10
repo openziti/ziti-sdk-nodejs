@@ -248,6 +248,19 @@ static void CallJs_on_listen_client_connect(napi_env env, napi_value js_cb, void
     }
     ZITI_NODEJS_LOG(DEBUG, "client: %p", item->client);
 
+    // js_client_item.caller_id = caller_id
+    if (NULL != item->caller_id) {
+      napi_value js_caller_id;
+      rc = napi_create_string_utf8(env, item->caller_id, NAPI_AUTO_LENGTH, &js_caller_id);
+      if (rc != napi_ok) {
+        napi_throw_error(env, "EINVAL", "failure to create obj.caller_id");
+      }
+      rc = napi_set_named_property(env, js_client_item, "caller_id", js_caller_id);
+      if (rc != napi_ok) {
+        napi_throw_error(env, "EINVAL", "failure to set named property caller_id");
+      }
+    }
+
 
     ZITI_NODEJS_LOG(INFO, "calling JS on_listen_client_connect callback...");
 
@@ -265,6 +278,9 @@ static void CallJs_on_listen_client_connect(napi_env env, napi_value js_cb, void
     }
 
   }
+
+  free(item->caller_id);
+  free(item);
 }
 
 static void on_listen_client_connect(ziti_connection client, int status) {
@@ -278,6 +294,13 @@ static void on_listen_client_connect(ziti_connection client, int status) {
   item->client = client;
   item->handle = conn_handle_of(client);
   item->js_arb_data = addon_data->js_arb_data;
+  // who is calling: the identity the dialer sent, which the SDK keeps on the connection ("" when it sent none)
+  if (status == ZITI_OK) {
+    const char *caller_id = ziti_conn_source_identity(client);
+    if (NULL != caller_id) {
+      item->caller_id = strdup(caller_id);
+    }
+  }
 
   // Initiate the call into the JavaScript callback. 
   // The call into JavaScript will not have happened 
