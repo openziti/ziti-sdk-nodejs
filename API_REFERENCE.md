@@ -55,6 +55,9 @@ Create a connection to Ziti Service.
 
 ### @openziti/ziti-sdk-nodejs~express(express, serviceName) ⇒ <code>\*</code>
 Wrap ExpressJS to facilitate hosting (listening) on a Ziti Service instead of a TCP port.
+In a request handler, `req.socket.callerId` is the identity name that the dialing SDK reports for itself
+(`undefined` when it reports none). Ziti passes it on as sent, so use it for logging and attribution,
+not for authorization.
 
 **Kind**: inner method of [<code>@openziti/ziti-sdk-nodejs</code>](#module_@openziti/ziti-sdk-nodejs)  
 **Returns**: <code>\*</code> - The wrapped express() object.  
