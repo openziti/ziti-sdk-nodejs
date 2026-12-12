@@ -16,12 +16,14 @@ limitations under the License.
 
 #include "ziti-nodejs.h"
 #include <string.h>
+#include <stc/cstr.h>
 
-// An item that will be generated here and passed into the JavaScript on_data callback
+// An item that will be generated here and passed into the JavaScript on_data callback. The data follows the item in
+// the same allocation, so freeing the item frees the data.
 typedef struct OnDataItem {
 
-  const unsigned char *buf;
-  int len;
+  size_t len;
+  unsigned char buf[];
 
 } OnDataItem;
 
@@ -137,6 +139,38 @@ static void CallJs_on_connect(napi_env env, napi_value js_cb, void* context, voi
       napi_throw_error(env, NULL, "Unable to napi_call_function");
     }
   }
+  free(data);
+}
+
+// What ziti_connect_stream's connect callback is told: an error, or the handle of the connection.
+typedef struct ConnectResult {
+  int status;
+  int64_t handle;
+} ConnectResult;
+
+/**
+ * Calls the JavaScript 'connect' callback of ziti_connect_stream() as (err, handle): err is an Error and handle is
+ * undefined when the dial failed.
+ */
+static void CallJs_on_connect_stream(napi_env env, napi_value js_cb, void* context, void* data) {
+  (void) context;
+  ConnectResult* result = (ConnectResult*) data;
+
+  if (env != NULL) {
+    napi_value undefined, argv[2];
+    napi_get_undefined(env, &undefined);
+    if (result->status == ZITI_OK) {
+      argv[0] = undefined;
+      napi_create_int64(env, result->handle, &argv[1]);
+    } else {
+      napi_value msg;
+      napi_create_string_utf8(env, ziti_errorstr(result->status), NAPI_AUTO_LENGTH, &msg);
+      napi_create_error(env, NULL, msg, &argv[0]);
+      argv[1] = undefined;
+    }
+    napi_call_function(env, undefined, js_cb, 2, argv, NULL);
+  }
+  free(result);
 }
 
 
@@ -161,14 +195,19 @@ static void CallJs_on_data(napi_env env, napi_value js_cb, void* context, void* 
     napi_value undefined, js_buffer;
     void* result_data;
 
-    // Convert the buffer to a napi_value.
-    status = napi_create_buffer_copy(env,
-                              item->len,
-                              (const void*)item->buf,
-                              (void**)&result_data,
-                              &js_buffer);
-    if (status != napi_ok) {
-      napi_throw_error(env, NULL, "Unable to napi_create_buffer_copy");
+    if (item == NULL) {
+      // the end of a ziti_connect_stream() connection
+      napi_get_null(env, &js_buffer);
+    } else {
+      // Convert the buffer to a napi_value.
+      status = napi_create_buffer_copy(env,
+                                item->len,
+                                (const void*)item->buf,
+                                (void**)&result_data,
+                                &js_buffer);
+      if (status != napi_ok) {
+        napi_throw_error(env, NULL, "Unable to napi_create_buffer_copy");
+      }
     }
 
     // Retrieve the JavaScript `undefined` value so we can use it as the `this`
@@ -191,9 +230,23 @@ static void CallJs_on_data(napi_env env, napi_value js_cb, void* context, void* 
       napi_throw_error(env, NULL, "Unable to napi_call_function");
     }
   }
+  // the item owns its data, whether JavaScript got it or not
+  free(item);
 }
 
 
+
+/**
+ * The end of a ziti_connect_stream() connection (the peer ended it, or it failed): on_data is called with null, once.
+ * The call is queued after the data that came before it, on the same tsfn.
+ */
+static void report_end(ConnAddonData* addon_data) {
+  if (!addon_data->notifyEnd || addon_data->tsfn_on_data == NULL) return;
+  addon_data->notifyEnd = false;
+  if (napi_call_threadsafe_function(addon_data->tsfn_on_data, NULL, napi_tsfn_blocking) != napi_ok) {
+    ZITI_NODEJS_LOG(ERROR, "Unable to napi_call_threadsafe_function");
+  }
+}
 
 /**
  * This function is the callback invoked by the C-SDK when data arrives on the connection.
@@ -210,21 +263,21 @@ long on_data(struct ziti_conn *conn, const unsigned char *buf, long len) {
       ZITI_NODEJS_LOG(DEBUG, "skipping ziti_close on ZITI_EOF due to isWebsocket=true");
       return 0;
     } else {
+      report_end(addon_data);
       dial_close(conn);
       return 0;
     }
   }
   else if (len < 0) {
+    report_end(addon_data);
     dial_close(conn);
     return 0;
   }
   else {
 
-    OnDataItem* item = memset(malloc(sizeof(*item)), 0, sizeof(*item));
-    item->buf = buf;
-    item->buf = calloc(1, len);
-    memcpy((void*)item->buf, buf, len);
+    OnDataItem* item = malloc(sizeof(*item) + len);
     item->len = len;
+    memcpy(item->buf, buf, len);
 
     // if (addon_data->isWebsocket) {
     //   hexDump("on_data", item->buf, item->len);
@@ -239,6 +292,7 @@ long on_data(struct ziti_conn *conn, const unsigned char *buf, long len) {
         napi_tsfn_blocking);
     if (status != napi_ok) {
       ZITI_NODEJS_LOG(ERROR, "Unable to napi_call_threadsafe_function");
+      free(item);
     }
 
     return len;
@@ -254,16 +308,23 @@ void on_connect(ziti_connection conn, int status) {
 
 
   ConnAddonData* addon_data = (ConnAddonData*) ziti_conn_data(conn);
-  int64_t* the_handle = NULL;
+  void* the_handle = NULL;
 
   ZITI_NODEJS_LOG(DEBUG, "conn: %p, status: %o, isWebsocket: %o", conn, status, addon_data->isWebsocket);
 
-  if (status == ZITI_OK) {
+  if (addon_data->notifyEnd) {
+    // ziti_connect_stream: its connect callback is told the status as well
+    ConnectResult* result = malloc(sizeof(*result));
+    result->status = status;
+    result->handle = addon_data->handle;
+    the_handle = result;
+  } else if (status == ZITI_OK) {
 
     // Save the handle of the connection (what JavaScript holds for it) to the heap. The JavaScript marshaller
     // (CallJs) will free this item after having sent it to JavaScript.
-    the_handle = malloc(sizeof(*the_handle));
-    *the_handle = addon_data->handle;
+    int64_t* handle = malloc(sizeof(*handle));
+    *handle = addon_data->handle;
+    the_handle = handle;
   }
 
     ZITI_NODEJS_LOG(DEBUG, "the_handle: %p", the_handle);
@@ -277,6 +338,7 @@ void on_connect(ziti_connection conn, int status) {
       napi_tsfn_blocking);
     if (nstatus != napi_ok) {
       ZITI_NODEJS_LOG(ERROR, "Unable to napi_call_threadsafe_function");
+      free(the_handle);
     }
 
   // The connect callback is called once, so this tsfn has done its job.
@@ -289,6 +351,56 @@ void on_connect(ziti_connection conn, int status) {
   }
 }
 
+
+/**
+ * The two threadsafe functions of a dialed connection: its connect callback (called by `connect_call_js`) and its data
+ * callback. A tsfn keeps the process alive until it is released (see release_conn_tsfns). On failure it throws, and
+ * frees addon_data.
+ */
+static bool create_conn_tsfns(napi_env env, ConnAddonData* addon_data,
+                              napi_value js_connect_cb, napi_threadsafe_function_call_js connect_call_js,
+                              napi_value js_data_cb) {
+  napi_status status;
+  napi_value work_name_connect, work_name_data;
+
+  // Create strings to describe these asynchronous operations.
+  status = napi_create_string_utf8(env, "N-API on_connect", NAPI_AUTO_LENGTH, &work_name_connect);
+  if (status != napi_ok) {
+    napi_throw_error(env, NULL, "Unable to napi_create_string_utf8");
+    free(addon_data);
+    return false;
+  }
+
+  // Convert the callback retrieved from JavaScript into a thread-safe function (tsfn) 
+  // which we can call from a worker thread.
+  status = napi_create_threadsafe_function(
+      env, js_connect_cb, NULL, work_name_connect, 0, 1, NULL, NULL, NULL, connect_call_js,
+      &(addon_data->tsfn_on_connect));
+  if (status != napi_ok) {
+    napi_throw_error(env, NULL, "Unable to napi_create_threadsafe_function");
+    free(addon_data);
+    return false;
+  }
+
+  status = napi_create_string_utf8(env, "N-API on_data", NAPI_AUTO_LENGTH, &work_name_data);
+  if (status != napi_ok) {
+    napi_throw_error(env, NULL, "Unable to napi_create_string_utf8");
+    release_conn_tsfns(addon_data);
+    free(addon_data);
+    return false;
+  }
+
+  status = napi_create_threadsafe_function(
+      env, js_data_cb, NULL, work_name_data, 0, 1, NULL, NULL, NULL, CallJs_on_data,
+      &(addon_data->tsfn_on_data));
+  if (status != napi_ok) {
+    napi_throw_error(env, NULL, "Unable to napi_create_threadsafe_function");
+    release_conn_tsfns(addon_data);
+    free(addon_data);
+    return false;
+  }
+  return true;
+}
 
 /**
  * 
@@ -325,79 +437,14 @@ napi_value _ziti_dial(napi_env env, const napi_callback_info info) {
   }
   ZITI_NODEJS_LOG(DEBUG, "isWebsocket is: %o", isWebsocket);
 
-  // Obtain ptr to JS 'connect' callback function
-  napi_value js_connect_cb = args[2];
-  napi_value work_name_connect;
-
   ConnAddonData* addon_data = memset(malloc(sizeof(*addon_data)), 0, sizeof(*addon_data));
 
   addon_data->isWebsocket = isWebsocket;
 
-  // Create a string to describe this asynchronous operation.
-  status = napi_create_string_utf8(
-    env,
-    "N-API on_connect",
-    NAPI_AUTO_LENGTH,
-    &work_name_connect);
-  if (status != napi_ok) {
-    napi_throw_error(env, NULL, "Unable to napi_create_string_utf8");
-  }
-
-  // Convert the callback retrieved from JavaScript into a thread-safe function (tsfn) 
-  // which we can call from a worker thread.
-  status = napi_create_threadsafe_function(
-      env,
-      js_connect_cb,
-      NULL,
-      work_name_connect,
-      0,
-      1,
-      NULL,
-      NULL,
-      NULL,
-      CallJs_on_connect,
-      &(addon_data->tsfn_on_connect));
-  if (status != napi_ok) {
-    napi_throw_error(env, NULL, "Unable to napi_create_threadsafe_function");
-    free(addon_data);
+  if (!create_conn_tsfns(env, addon_data, args[2], CallJs_on_connect, args[3])) {
     return NULL;
   }
 
-  // Obtain ptr to JS 'data' callback function
-  napi_value js_data_cb = args[3];
-  napi_value work_name_data;
-
-  // Create a string to describe this asynchronous operation.
-  status = napi_create_string_utf8(
-    env,
-    "N-API on_data",
-    NAPI_AUTO_LENGTH,
-    &work_name_data);
-  if (status != napi_ok) {
-    napi_throw_error(env, NULL, "Unable to napi_create_string_utf8");
-  }
-
-  // Convert the callback retrieved from JavaScript into a thread-safe function (tsfn) 
-  // which we can call from a worker thread.
-  status = napi_create_threadsafe_function(
-      env,
-      js_data_cb,
-      NULL,
-      work_name_data,
-      0,
-      1,
-      NULL,
-      NULL,
-      NULL,
-      CallJs_on_data,
-      &(addon_data->tsfn_on_data));
-  if (status != napi_ok) {
-    napi_throw_error(env, NULL, "Unable to napi_create_threadsafe_function");
-    release_conn_tsfns(addon_data);
-    free(addon_data);
-    return NULL;
-  }
-  
   // Init a Ziti connection object, and attach our add-on data to it so we can 
   // pass context around between our callbacks, as propagate it all the way out
   // to the JavaScript callbacks
@@ -442,6 +489,119 @@ napi_value _ziti_dial(napi_env env, const napi_callback_info info) {
 
 
 
+// Reads a string argument into `out` (utf-8, all of it): false when the argument is not a string.
+static bool get_string_arg(napi_env env, napi_value arg, cstr* out) {
+  napi_valuetype type;
+  size_t len = 0;
+  if (napi_typeof(env, arg, &type) != napi_ok || type != napi_string) return false;
+  if (napi_get_value_string_utf8(env, arg, NULL, 0, &len) != napi_ok) return false;
+  cstr str = cstr_with_size((isize) len, '\0');
+  if (napi_get_value_string_utf8(env, arg, cstr_data(&str), len + 1, &len) != napi_ok) {
+    cstr_drop(&str);
+    return false;
+  }
+  cstr_drop(out);
+  *out = str;
+  return true;
+}
+
+/**
+ * Dials `service` for ziti_connect_stream(). `identity` and `dial_data` count as missing when they are empty. On
+ * failure it throws, and leaves nothing behind (the callers' strings are theirs to drop).
+ */
+static void connect_stream(napi_env env, napi_value js_connect_cb, napi_value js_data_cb,
+                           const cstr* service, const cstr* identity, cstr* dial_data) {
+  if (ztx == NULL) {
+    napi_throw_error(env, "EINVAL", "ziti context not initialized");
+    return;
+  }
+
+  ConnAddonData* addon_data = memset(malloc(sizeof(*addon_data)), 0, sizeof(*addon_data));
+  addon_data->notifyEnd = true;
+  if (!create_conn_tsfns(env, addon_data, js_connect_cb, CallJs_on_connect_stream, js_data_cb)) {
+    return;
+  }
+
+  ziti_connection conn;
+  int rc = ziti_conn_init(ztx, &conn, addon_data);
+  if (rc != ZITI_OK) {
+    napi_throw_error(env, NULL, "failure in 'ziti_conn_init");
+    release_conn_tsfns(addon_data);
+    free(addon_data);
+    return;
+  }
+
+  // JavaScript gets this handle with the connect callback: it is how it refers to the connection from now on
+  addon_data->handle = conn_handle_register(conn);
+  if (addon_data->handle == 0) {
+    napi_throw_error(env, NULL, "Unable to register the connection");
+    // the SDK keeps the connection until it is closed, and its data is about to be freed
+    ziti_conn_set_data(conn, NULL);
+    ziti_close(conn, NULL);
+    release_conn_tsfns(addon_data);
+    free(addon_data);
+    return;
+  }
+
+  // from here on dial_close() frees addon_data, once the SDK has closed the connection
+  addon_data->next = dialed;
+  dialed = addon_data;
+
+  ziti_dial_opts opts = {
+      .identity = cstr_is_empty(identity) ? NULL : cstr_str(identity),
+      .stream = true,
+      .app_data = cstr_is_empty(dial_data) ? NULL : cstr_data(dial_data), // the SDK copies it
+      .app_data_sz = cstr_size(dial_data),
+  };
+  rc = ziti_dial_with_options(conn, cstr_str(service), &opts, on_connect, on_data);
+  if (rc != ZITI_OK) {
+    // on_connect will not be called
+    dial_close(conn);
+    napi_throw_error(env, NULL, "failure in 'ziti_dial");
+  }
+}
+
+/**
+ * ziti_connect_stream(service, identity, dialData, onConnect, onData): dials a service for lib/stream.js.
+ * onConnect is called once as (err, handle); onData is called with a Buffer for each piece of data, and once with
+ * null when the peer ends the connection or it fails. `identity` (the terminator to dial) and `dialData` (data for the
+ * hosting side) may be undefined. It throws when the dial cannot be started, as ziti_dial does.
+ */
+static napi_value _ziti_connect_stream(napi_env env, const napi_callback_info info) {
+  size_t argc = 5;
+  napi_value args[5];
+  if (napi_get_cb_info(env, info, &argc, args, NULL, NULL) != napi_ok) {
+    napi_throw_error(env, NULL, "Failed to parse arguments");
+    return NULL;
+  }
+  if (argc < 5) {
+    napi_throw_error(env, "EINVAL", "too few arguments, signature => (service, identity, dialData, onConnect, onData)");
+    return NULL;
+  }
+  for (size_t i = 3; i < 5; i++) {
+    napi_valuetype type;
+    napi_typeof(env, args[i], &type);
+    if (type != napi_function) {
+      napi_throw_error(env, "EINVAL", "onConnect and onData must be functions");
+      return NULL;
+    }
+  }
+
+  cstr service = cstr_init(), identity = cstr_init(), dial_data = cstr_init();
+  if (!get_string_arg(env, args[0], &service)) {
+    napi_throw_error(env, "EINVAL", "service must be a string");
+  } else {
+    get_string_arg(env, args[1], &identity);
+    get_string_arg(env, args[2], &dial_data);
+    connect_stream(env, args[3], args[4], &service, &identity, &dial_data);
+  }
+  cstr_drop(&service);
+  cstr_drop(&identity);
+  cstr_drop(&dial_data);
+  return NULL;
+}
+
+
 /**
  * 
  */
@@ -457,6 +617,16 @@ void expose_ziti_dial(napi_env env, napi_value exports) {
   status = napi_set_named_property(env, exports, "ziti_dial", fn);
   if (status != napi_ok) {
     napi_throw_error(env, NULL, "Unable to populate exports for 'ziti_dial");
+  }
+
+  status = napi_create_function(env, NULL, 0, _ziti_connect_stream, NULL, &fn);
+  if (status != napi_ok) {
+    napi_throw_error(env, NULL, "Unable to wrap native function '_ziti_connect_stream");
+  }
+
+  status = napi_set_named_property(env, exports, "ziti_connect_stream", fn);
+  if (status != napi_ok) {
+    napi_throw_error(env, NULL, "Unable to populate exports for 'ziti_connect_stream");
   }
 
 }

@@ -1,4 +1,4 @@
-// Echo server bound to a Ziti service: writes back whatever a client sends.
+// Echo server bound to a Ziti service: writes back whatever a client sends, and closes the connection when the client is done.
 // Usage: node echo-server.mjs <identity.json> <service>
 // Prints READY on its own line once the service is bound (the launcher in ../helpers/servers.mjs waits for it).
 import ziti from "../../../ziti.js";
@@ -26,6 +26,29 @@ try {
     process.exit(1);
 }
 
+// the app closes every client once (see lib/listen.js): when the peer ends the connection, or it is gone. A close
+// drops what is still queued to be written, so when the peer has ended, the client is closed once its echoes are written.
+const closed = new Set();
+const pending = new Map(); // client -> writes that are not done
+const ended = new Set(); // the clients whose peer has ended
+const closeOnce = (client) => {
+    if (!closed.has(client)) {
+        closed.add(client);
+        pending.delete(client);
+        ended.delete(client);
+        ziti.close(client);
+    }
+};
+const write = (client, buf) => {
+    pending.set(client, (pending.get(client) ?? 0) + 1);
+    ziti.write(client, buf, () => {
+        if (closed.has(client)) return;
+        const left = (pending.get(client) ?? 1) - 1;
+        pending.set(client, left);
+        if (left === 0 && ended.has(client)) closeOnce(client);
+    });
+};
+
 ziti.listen(service, 1,
     (rc) => {
         if (rc === 0) {
@@ -40,6 +63,9 @@ ziti.listen(service, 1,
     (item) => {
         // item = { client, js_arb_data, app_data }; app_data is missing when the client goes away
         if (item.app_data) {
-            ziti.write(item.client, item.app_data, () => {});
+            write(item.client, item.app_data);
+        } else {
+            ended.add(item.client);
+            if (!pending.get(item.client)) closeOnce(item.client);
         }
     });

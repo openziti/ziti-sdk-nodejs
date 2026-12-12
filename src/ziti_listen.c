@@ -144,15 +144,15 @@ static ssize_t on_listen_client_data(ziti_connection client, const uint8_t *data
     item->app_data_sz = len;
   }
 
-  // The client is not closed here, whichever way it ended: the SDK keeps a connection until ziti_close() and
-  // frees it when that is done, so whoever closes it must do so once. JavaScript does, with ziti.close() (see
-  // lib/listen.js): this call reaches it as a client with no data, which ZitiSocket turns into its destroy().
+  // The client is not closed here, and neither is its write side, whichever way it ended: the peer that ended its
+  // side (EOF) can still be answered, and the SDK keeps a connection until ziti_close() and frees it when that is
+  // done, so whoever closes it must do so once. JavaScript does, with ziti.close() (see lib/listen.js): this call
+  // reaches it as a client with no data, which ZitiSocket turns into its destroy().
   if (len > 0) {
     /* NOP */
   }
   else if ((len == ZITI_EOF) || (len == ZITI_CONN_CLOSED)) {
       ZITI_NODEJS_LOG(DEBUG, "on_listen_client_data: client disconnected");
-      ziti_close_write(client);
   }
   else {
       ZITI_NODEJS_LOG(ERROR, "on_listen_client_data: error: %zd(%s)", len, ziti_errorstr(len));
