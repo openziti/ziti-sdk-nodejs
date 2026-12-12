@@ -155,6 +155,26 @@ test.suite("ziti.connect", () => {
         assert.strictEqual(await read(net.service), "dial_data=");
     });
 
+    test("a service found by its intercept address gets the dial data the SDK makes for it", async (t) => {
+        const net = await setupNetwork(t.name, { intercept: true });
+        server = await startServer("dial-data-server.mjs", net);
+        await ziti.init(net.client.identity);
+
+        // what ziti.httpAgent does for http://<intercept host>:<intercept port>
+        const agent = ziti.httpAgent("http://" + net.intercept.host);
+        const s = await new Promise((resolve, reject) => {
+            agent.createConnection({ host: net.intercept.host, port: net.intercept.port }, (err, sock) => (err ? reject(err) : resolve(sock)));
+        });
+        let data = "";
+        s.on("data", (chunk) => (data += chunk));
+        await once(s, "close", { signal: AbortSignal.timeout(10000) });
+
+        assert.match(data, /^dial_data=\{.*\}$/, `the hosting side got: ${data}`);
+        const sent = JSON.parse(data.slice("dial_data=".length));
+        assert.strictEqual(sent.dst_protocol, "tcp");
+        assert.strictEqual(sent.dst_port, String(net.intercept.port));
+    });
+
     test("http.get through ziti.httpAgent returns the status and the body", async (t) => {
         const net = await setupNetwork(t.name);
         server = await startServer("http-server.mjs", net);
