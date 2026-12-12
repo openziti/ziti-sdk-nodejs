@@ -171,6 +171,14 @@ jobs:
         PRESET: ci-${{ matrix.config.target }}-${{ matrix.config.arch }}
         BUILD_DATE: ${{ steps.date.outputs.date }}
 
+    # the API reference is generated from the JSDoc of lib/*.js: a type jsdoc cannot parse in any of them empties it, and
+    # it has to be regenerated (`npm run docs`) when the JSDoc changes. The unit tests of the test job run without the
+    # dev dependencies, so this one is run here, where `npm install` has brought them.
+    - name: Check that the API reference renders and is up to date
+      if: matrix.config.target == 'linux' && matrix.config.arch == 'x64'
+      shell: bash
+      run: node --test tests/docs.test.mjs
+
     # also when the build failed: the dependencies are the slow part and are complete by then
     - name: cache dependencies
       if: ${{ !cancelled() && steps.cache-restore.outputs.cache-hit != 'true' }}
