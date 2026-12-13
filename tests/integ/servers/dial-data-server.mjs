@@ -23,7 +23,20 @@ try {
     process.exit(1);
 }
 
-const dialData = new Map(); // client -> what its dial sent along
+// The two callbacks below are separate threadsafe functions, and Node does not order calls across those: a client's
+// accept can be reported before its dial. So the answer waits for both.
+const clients = new Map(); // client -> { data: what its dial sent along, accepted: true once its accept is reported }
+const state = (client) => {
+    if (!clients.has(client)) clients.set(client, {});
+    return clients.get(client);
+};
+const answer = (client) => {
+    const { data, accepted } = state(client);
+    if (data === undefined || !accepted) return;
+    clients.delete(client);
+    // tell the client what it sent, and close once that is written
+    ziti.write(client, Buffer.from(`dial_data=${data}`), () => ziti.close(client));
+};
 
 ziti.listen(service, 1,
     (rc) => {
@@ -34,11 +47,12 @@ ziti.listen(service, 1,
             process.exit(1);
         }
     },
-    (item) => dialData.set(item.client, item.clt_ctx?.app_data?.toString() ?? ""), // a client dialed the service
-    (item) => {
-        // the client's connection is accepted: tell it what it sent, and close once that is written
-        const text = dialData.get(item.client) ?? "";
-        dialData.delete(item.client);
-        ziti.write(item.client, Buffer.from(`dial_data=${text}`), () => ziti.close(item.client));
+    (item) => { // a client dialed the service
+        state(item.client).data = item.clt_ctx?.app_data?.toString() ?? "";
+        answer(item.client);
+    },
+    (item) => { // the client's connection is accepted
+        state(item.client).accepted = true;
+        answer(item.client);
     },
     () => {}); // data from the client: not read

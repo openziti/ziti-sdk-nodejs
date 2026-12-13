@@ -4,6 +4,7 @@ import assert from "node:assert";
 import { createRequire } from "node:module";
 import { once } from "node:events";
 import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
 const { ZitiDuplex, connectStream } = require("../lib/stream.js");
@@ -186,7 +187,7 @@ test.suite("ZitiDuplex", () => {
         test("does not keep the process alive", async () => {
             const { spawnSync } = await import("node:child_process");
             const code = `
-                const { ZitiDuplex } = require(${JSON.stringify(new URL("../lib/stream.js", import.meta.url).pathname)});
+                const { ZitiDuplex } = require(${JSON.stringify(fileURLToPath(new URL("../lib/stream.js", import.meta.url)))});
                 const s = new ZitiDuplex(1, { binding: { ziti_close() {}, ziti_write() {} } });
                 s.setTimeout(60000);
             `;
