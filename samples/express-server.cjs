@@ -1,7 +1,8 @@
 // Usage: node express-server.cjs <identity.json> <service-name>
 //
 // Serves a small Express app on a Ziti service instead of a TCP port, from CommonJS. The identity needs Bind
-// permission on the service; clients reach it by dialing the service (for example with http-get.mjs).
+// permission on the service; clients reach it by dialing the service (for example with http-get.mjs), and
+// http://<service-name>/whoami answers with the identity of the caller.
 // Express is a dev dependency of this repository; in your own project run `npm install express`.
 
 // const ziti = require('@openziti/ziti-sdk-nodejs');
@@ -31,6 +32,12 @@ if (!identityFile || !serviceName) {
     // Existing routing, middleware, etc. stay as they are
     app.get('/', (req, res) => {
         res.send('Hello from a dark web server!');
+    });
+
+    // Who is calling: the name of the identity that dialed, as its SDK reports it (undefined when it reports none).
+    // Ziti passes it on as sent, so use it for logging and attribution, not to authorize requests
+    app.get('/whoami', (req, res) => {
+        res.json({ identity: req.socket.callerId });
     });
 
     // The first argument (a port) is ignored by the Ziti listener; the callback gets the bind result

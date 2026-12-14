@@ -248,7 +248,8 @@ const express = require('express');
 
 })();
 ```
-A runnable version is in [samples/express-server.cjs](samples/express-server.cjs).
+A runnable version is in [samples/express-server.cjs](samples/express-server.cjs); it also answers `/whoami` with
+the caller's identity (see "Who is calling" above).
 
 # API Reference
 For doc concerning API's contained in this SDK, you may be interested in this
