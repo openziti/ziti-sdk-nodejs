@@ -55,6 +55,24 @@ test.suite("ZitiDuplex", () => {
         assert.deepStrictEqual(binding.calls.close, [7]);
     });
 
+    test("null with an error destroys the stream with it: 'error', no 'end', closed once", async () => {
+        const binding = fakeBinding();
+        const s = new ZitiDuplex(3, { binding });
+        const events = [];
+        s.on("data", () => events.push("data"));
+        s.on("end", () => events.push("end"));
+        const failure = Object.assign(new Error("connection timed out"), { status: -12 });
+        const failed = once(s, "error");
+        const closed = new Promise((resolve) => s.once("close", resolve)); // once() would reject on the 'error'
+        s._deliver(Buffer.from("partial"));
+        s._deliver(null, failure);
+        const [err] = await failed;
+        await closed;
+        assert.strictEqual(err, failure);
+        assert.ok(!events.includes("end"), "a connection that failed looked like a complete one");
+        assert.deepStrictEqual(binding.calls.close, [3]);
+    });
+
     test("write maps a negative status to an error", async () => {
         const binding = fakeBinding({ writeStatus: () => -5 });
         const s = new ZitiDuplex(1, { binding });
@@ -243,6 +261,18 @@ test.suite("connectStream", () => {
         const chunk = await new Promise((resolve) => sock.once("data", resolve));
         assert.strictEqual(chunk.toString(), "early");
         sock.destroy();
+    });
+
+    test("a failure that ends the connection before the callback has the stream is kept for it", async () => {
+        const binding = fakeBinding();
+        let sock;
+        connectStream("svc", (err, s) => { sock = s; }, binding);
+        const failure = new Error("connection timed out");
+        binding.onData(Buffer.from("early"));
+        binding.onData(null, failure);
+        binding.onConnect(undefined, 1);
+        const [err] = await once(sock, "error");
+        assert.strictEqual(err, failure);
     });
 
     test("an error from the native reaches the callback", async () => {

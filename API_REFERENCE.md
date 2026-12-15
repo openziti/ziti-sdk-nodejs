@@ -301,8 +301,9 @@ write data to a Ziti connection.
 Connect to a Ziti Service. The callback gets a `stream.Duplex` that `http.Agent` accepts as a socket, so what
 works on a socket (`pipe`, `write`, `end`, `destroy`, `setTimeout`) works on it. It is not a `net.Socket`: it
 has no `fd`, and `ref()`/`unref()` do nothing (an open connection keeps the process alive). `end()` half-closes: the
-peer gets the end of the stream after the data that was written, and can still answer; the connection is closed when
-the peer ends it or the stream is destroyed.
+peer gets the end of the stream after the data that was written, and can still answer. When the peer ends its side,
+the stream ends its own once what was written has gone out, and the connection is closed; it is closed as well when
+the stream is destroyed. A connection that fails ends with `'error'`, not `'end'`.
 
 **Kind**: inner method of [<code>@openziti/ziti-sdk-nodejs</code>](#module_@openziti/ziti-sdk-nodejs)  
 **Returns**: <code>void</code> - No return value.  

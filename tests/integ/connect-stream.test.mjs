@@ -4,6 +4,7 @@ import test from "node:test";
 import assert from "node:assert";
 import http from "node:http";
 import { once } from "node:events";
+import { readFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import ziti from "../../ziti.js";
 import { setupNetwork } from "./helpers/ziti-cli.mjs";
@@ -48,6 +49,17 @@ async function writeAll(s, buf, chunkSize) {
         if (!s.write(buf.subarray(off, off + chunkSize))) {
             await once(s, "drain");
         }
+    }
+}
+
+/** The first match of `re` in what the server printed; rejects when it has not printed it within WAIT_MS. */
+async function serverPrinted(logPath, re) {
+    const deadline = Date.now() + WAIT_MS;
+    for (;;) {
+        const m = readFileSync(logPath, "utf8").match(re);
+        if (m) return m;
+        if (Date.now() > deadline) throw new Error(`the server did not print ${re} within ${WAIT_MS} ms`);
+        await sleep(50);
     }
 }
 
@@ -136,6 +148,32 @@ test.suite("ziti.connect", () => {
         s.end("hello");
         await closed; // the server answers when it sees the end of the client's side, and closes the connection after
         assert.strictEqual(data, "got 5 bytes: hello");
+    });
+
+    test("a server that ends its side first still gets everything the client writes after that", async (t) => {
+        const net = await setupNetwork(t.name);
+        server = await startServer("half-close-server.mjs", net);
+        await ziti.init(net.client.identity);
+
+        const s = await connect(net.service);
+        let data = "";
+        let error;
+        s.on("data", (chunk) => (data += chunk));
+        s.on("error", (err) => (error = err));
+        const closed = new Promise((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error(`not closed within ${WAIT_MS} ms`)), WAIT_MS);
+            s.once("close", () => { clearTimeout(timer); resolve(); });
+        });
+        // queued at once: the server's end comes while most of it is still to be written
+        const chunk = Buffer.alloc(64 * 1024, 7);
+        for (let i = 0; i < 64; i++) s.write(chunk);
+        s.end();
+        await closed;
+
+        assert.strictEqual(error, undefined, `the stream failed: ${error?.message}`);
+        assert.strictEqual(data, "hello");
+        const [, sent] = await serverPrinted(server.logPath, /client sent (\d+) bytes/);
+        assert.strictEqual(Number(sent), 64 * chunk.length);
     });
 
     test("the dial data of a DialInfo reaches the hosting side", async (t) => {

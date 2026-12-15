@@ -79,7 +79,8 @@ static char* strndup(char* p, size_t len) {
  */
 typedef struct ConnAddonData {
   bool isWebsocket;
-  bool notifyEnd; // ziti_connect_stream: JavaScript is told when the peer ends the connection (on_data with null), and gets (err, handle)
+  bool isStream; // ziti_connect_stream: its connect callback gets (err, handle), and on_data is told of the end (null)
+  bool endReported; // ziti_connect_stream: the end was reported to on_data (it is, once)
   napi_async_work work;
   napi_threadsafe_function tsfn_on_connect;
   napi_threadsafe_function tsfn_on_data;

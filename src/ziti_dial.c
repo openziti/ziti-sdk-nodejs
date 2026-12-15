@@ -19,8 +19,11 @@ limitations under the License.
 #include <stc/cstr.h>
 
 // An item that will be generated here and passed into the JavaScript on_data callback. The data follows the item in
-// the same allocation, so freeing the item frees the data.
+// the same allocation, so freeing the item frees the data. An item with `end` set has no data: it is the end of a
+// ziti_connect_stream() connection, clean (status 0) or not (the error).
 typedef struct OnDataItem {
+  bool end;
+  int status;
 
   size_t len;
   unsigned char buf[];
@@ -192,12 +195,19 @@ static void CallJs_on_data(napi_env env, napi_value js_cb, void* context, void* 
   // When env is NULL, we simply skip over the call into Javascript and free the
   // items.
   if (env != NULL) {
-    napi_value undefined, js_buffer;
+    napi_value undefined, js_buffer, js_err = NULL;
     void* result_data;
 
-    if (item == NULL) {
-      // the end of a ziti_connect_stream() connection
+    if (item->end) {
+      // the end of a ziti_connect_stream() connection: (null), or (null, err) when it failed
       napi_get_null(env, &js_buffer);
+      if (item->status != 0) {
+        napi_value msg, code;
+        napi_create_string_utf8(env, ziti_errorstr(item->status), NAPI_AUTO_LENGTH, &msg);
+        napi_create_error(env, NULL, msg, &js_err);
+        napi_create_int32(env, item->status, &code);
+        napi_set_named_property(env, js_err, "status", code);
+      }
     } else {
       // Convert the buffer to a napi_value.
       status = napi_create_buffer_copy(env,
@@ -218,12 +228,13 @@ static void CallJs_on_data(napi_env env, napi_value js_cb, void* context, void* 
     }
 
     // Call the JavaScript function and pass it the data
+    napi_value argv[2] = { js_buffer, js_err };
     status = napi_call_function(
         env,
         undefined,
         js_cb,
-        1,
-        &js_buffer,
+        js_err != NULL ? 2 : 1,
+        argv,
         NULL
       );
     if (status != napi_ok) {
@@ -237,14 +248,18 @@ static void CallJs_on_data(napi_env env, napi_value js_cb, void* context, void* 
 
 
 /**
- * The end of a ziti_connect_stream() connection (the peer ended it, or it failed): on_data is called with null, once.
- * The call is queued after the data that came before it, on the same tsfn.
+ * The end of a ziti_connect_stream() connection: on_data is called with null, once, and with the error too when
+ * `status` is one (not 0). The call is queued after the data that came before it, on the same tsfn.
  */
-static void report_end(ConnAddonData* addon_data) {
-  if (!addon_data->notifyEnd || addon_data->tsfn_on_data == NULL) return;
-  addon_data->notifyEnd = false;
-  if (napi_call_threadsafe_function(addon_data->tsfn_on_data, NULL, napi_tsfn_blocking) != napi_ok) {
+static void report_end(ConnAddonData* addon_data, int status) {
+  if (!addon_data->isStream || addon_data->endReported || addon_data->tsfn_on_data == NULL) return;
+  addon_data->endReported = true;
+  OnDataItem* item = calloc(1, sizeof(*item));
+  item->end = true;
+  item->status = status;
+  if (napi_call_threadsafe_function(addon_data->tsfn_on_data, item, napi_tsfn_blocking) != napi_ok) {
     ZITI_NODEJS_LOG(ERROR, "Unable to napi_call_threadsafe_function");
+    free(item);
   }
 }
 
@@ -262,20 +277,27 @@ long on_data(struct ziti_conn *conn, const unsigned char *buf, long len) {
     if (addon_data->isWebsocket) {
       ZITI_NODEJS_LOG(DEBUG, "skipping ziti_close on ZITI_EOF due to isWebsocket=true");
       return 0;
+    } else if (addon_data->isStream) {
+      // the peer is done sending, and can still be written to: JavaScript ends its side and closes the connection
+      report_end(addon_data, 0);
+      return 0;
     } else {
-      report_end(addon_data);
       dial_close(conn);
       return 0;
     }
   }
   else if (len < 0) {
-    report_end(addon_data);
+    // a peer that closes the connection without ending its side first (ziti_close() sends no FIN) ends it with
+    // ZITI_CONN_CLOSED: a clean end. Any other code is a failure.
+    report_end(addon_data, len == ZITI_CONN_CLOSED ? 0 : (int) len);
     dial_close(conn);
     return 0;
   }
   else {
 
     OnDataItem* item = malloc(sizeof(*item) + len);
+    item->end = false;
+    item->status = 0;
     item->len = len;
     memcpy(item->buf, buf, len);
 
@@ -312,7 +334,7 @@ void on_connect(ziti_connection conn, int status) {
 
   ZITI_NODEJS_LOG(DEBUG, "conn: %p, status: %o, isWebsocket: %o", conn, status, addon_data->isWebsocket);
 
-  if (addon_data->notifyEnd) {
+  if (addon_data->isStream) {
     // ziti_connect_stream: its connect callback is told the status as well
     ConnectResult* result = malloc(sizeof(*result));
     result->status = status;
@@ -517,7 +539,7 @@ static void connect_stream(napi_env env, napi_value js_connect_cb, napi_value js
   }
 
   ConnAddonData* addon_data = memset(malloc(sizeof(*addon_data)), 0, sizeof(*addon_data));
-  addon_data->notifyEnd = true;
+  addon_data->isStream = true;
   if (!create_conn_tsfns(env, addon_data, js_connect_cb, CallJs_on_connect_stream, js_data_cb)) {
     return;
   }
@@ -564,8 +586,10 @@ static void connect_stream(napi_env env, napi_value js_connect_cb, napi_value js
 /**
  * ziti_connect_stream(service, identity, dialData, onConnect, onData): dials a service for lib/stream.js.
  * onConnect is called once as (err, handle); onData is called with a Buffer for each piece of data, and once with
- * null when the peer ends the connection or it fails. `identity` (the terminator to dial) and `dialData` (data for the
- * hosting side) may be undefined. It throws when the dial cannot be started, as ziti_dial does.
+ * null when the peer ends the connection, or with (null, err) when it fails (err.status is the SDK's code). The
+ * connection stays open when the peer has only ended its side: JavaScript closes it. `identity` (the terminator to
+ * dial) and `dialData` (data for the hosting side) may be undefined. It throws when the dial cannot be started, as
+ * ziti_dial does.
  */
 static napi_value _ziti_connect_stream(napi_env env, const napi_callback_info info) {
   size_t argc = 5;
