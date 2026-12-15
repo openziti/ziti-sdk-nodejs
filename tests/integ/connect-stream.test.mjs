@@ -3,6 +3,7 @@
 import test from "node:test";
 import assert from "node:assert";
 import http from "node:http";
+import https from "node:https";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -227,6 +228,26 @@ test.suite("ziti.connect", () => {
         for await (const chunk of res) chunks.push(chunk);
         assert.strictEqual(res.statusCode, 200);
         assert.deepStrictEqual(JSON.parse(Buffer.concat(chunks).toString()), { status: "OK" });
+    });
+
+    test("https.get through ziti.httpAgent speaks TLS to the server and checks its certificate", async (t) => {
+        const net = await setupNetwork(t.name, { intercept: true });
+        server = await startServer("https-server.mjs", net);
+        await ziti.init(net.client.identity);
+
+        // the server's certificate is for *.ziti.test, the intercept address is <service>.ziti.test
+        const ca = readFileSync(new URL("../fixtures/tls/ca.pem", import.meta.url));
+        const res = await new Promise((resolve, reject) => {
+            const req = https.get({ host: net.intercept.host, port: net.intercept.port, path: "/tls",
+                agent: ziti.httpAgent("https://", { ca }) }, resolve);
+            req.on("error", reject);
+            req.setTimeout(WAIT_MS, () => req.destroy(new Error(`no response within ${WAIT_MS} ms`)));
+        });
+        const chunks = [];
+        for await (const chunk of res) chunks.push(chunk);
+        assert.strictEqual(res.statusCode, 200);
+        assert.strictEqual(res.socket.authorized, true);
+        assert.deepStrictEqual(JSON.parse(Buffer.concat(chunks).toString()), { status: "OK", path: "/tls" });
     });
 
     test("connect to a service that does not exist calls back with an error", async (t) => {

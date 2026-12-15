@@ -23,7 +23,7 @@ OpenZiti SDK for Node.js
     * [~serviceAvailable(serviceName, onServiceAvailable)](#module_@openziti/ziti-sdk-nodejs..serviceAvailable) ⇒ <code>void</code>
     * [~write(conn, data, onWrite)](#module_@openziti/ziti-sdk-nodejs..write) ⇒ <code>void</code>
     * [~connect(dialInfo, cb)](#module_@openziti/ziti-sdk-nodejs..connect) ⇒ <code>void</code>
-    * [~httpAgent(url)](#module_@openziti/ziti-sdk-nodejs..httpAgent) ⇒ <code>http.Agent</code> \| <code>https.Agent</code>
+    * [~httpAgent(url, [options])](#module_@openziti/ziti-sdk-nodejs..httpAgent) ⇒ <code>http.Agent</code> \| <code>https.Agent</code>
     * [~onDataCallback](#module_@openziti/ziti-sdk-nodejs..onDataCallback) : <code>function</code>
     * [~onConnectCallback](#module_@openziti/ziti-sdk-nodejs..onConnectCallback) ⇒ <code>void</code>
     * [~onEnrollCallback](#module_@openziti/ziti-sdk-nodejs..onEnrollCallback) : <code>function</code>
@@ -315,9 +315,12 @@ the stream is destroyed. A connection that fails ends with `'error'`, not `'end'
 
 <a name="module_@openziti/ziti-sdk-nodejs..httpAgent"></a>
 
-### @openziti/ziti-sdk-nodejs~httpAgent(url) ⇒ <code>http.Agent</code> \| <code>https.Agent</code>
+### @openziti/ziti-sdk-nodejs~httpAgent(url, [options]) ⇒ <code>http.Agent</code> \| <code>https.Agent</code>
 An `http.Agent` (or `https.Agent`) whose connections go over Ziti: pass it as the `agent` option of
-`http.request`, `http.get`, `https.request` or `https.get`. `fetch` ignores `agent`.
+`http.request`, `http.get`, `https.request` or `https.get`. `fetch` ignores `agent`. An `https.Agent` speaks TLS over
+the Ziti connection, as `https` does over TCP: the server's certificate must be for the host of the request (the
+intercept address, or the service name) and is checked with the TLS options of the agent and of the request (`ca`,
+`servername`, `rejectUnauthorized`, ...).
 
 **Kind**: inner method of [<code>@openziti/ziti-sdk-nodejs</code>](#module_@openziti/ziti-sdk-nodejs)  
 **Returns**: <code>http.Agent</code> \| <code>https.Agent</code> - The agent.  
@@ -325,6 +328,7 @@ An `http.Agent` (or `https.Agent`) whose connections go over Ziti: pass it as th
 | Param | Type | Description |
 | --- | --- | --- |
 | url | <code>string</code> \| <code>object</code> | A URL: `http://...` gives an `http.Agent`, anything else an `https.Agent`; or the `http` or   `https` module itself. |
+| [options] | <code>object</code> | Options for the agent, as `new http.Agent(options)` and `new https.Agent(options)` take   them: `keepAlive`, and for https the TLS options, such as `ca` for a server whose certificate a private CA issued. |
 
 <a name="module_@openziti/ziti-sdk-nodejs..onDataCallback"></a>
 

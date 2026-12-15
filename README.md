@@ -262,7 +262,10 @@ side, what was written still goes out before the stream ends its own and the con
 closes it too. A connection that fails ends with `'error'`, not `'end'`.
 
 `ziti.httpAgent` works with `http.request`, `http.get`, `https.request` and `https.get`. `fetch` ignores the `agent`
-option, so a `fetch` does not go over Ziti: use `ziti.httpRequest` or an `http`/`https` request.
+option, so a `fetch` does not go over Ziti: use `ziti.httpRequest` or an `http`/`https` request. For `https://` the agent
+speaks TLS over the Ziti connection and checks the server's certificate against the host of the request, as `https`
+does: a server whose certificate a private CA issued needs that CA, given to the agent
+(`ziti.httpAgent("https://", { ca })`) or to the request.
 
 There is no read backpressure on `ziti.connect`, `ziti.httpAgent` or `ziti.dial`: what the peer sends is queued for
 JavaScript as it comes, so a consumer that is slower than the network makes the process grow.
