@@ -116,6 +116,14 @@ test.suite("ziti.httpAgent for https://", () => {
         await allClosed(addon);
     });
 
+    test("fails the request on bad TLS options and closes the Ziti connection", async () => {
+        const res = await get({ host: "web.ziti.test", path: "/", agent: httpAgent("https://", { key: "not a key" }) });
+        assert.ok(res.error, "the request went through");
+        assert.match(res.error.code, /^ERR_OSSL_/);
+        assert.deepStrictEqual(served, []);
+        await allClosed(addon);
+    });
+
     test("takes the TLS options of the request too", async () => {
         const res = await get({ host: "web.ziti.test", path: "/b", ca, agent: httpAgent("https://") });
         assert.ifError(res.error);
