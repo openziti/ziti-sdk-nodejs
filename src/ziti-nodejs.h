@@ -79,6 +79,8 @@ static char* strndup(char* p, size_t len) {
  */
 typedef struct ConnAddonData {
   bool isWebsocket;
+  bool isStream; // ziti_connect_stream: its connect callback gets (err, handle), and on_data is told of the end (null)
+  bool endReported; // ziti_connect_stream: the end was reported to on_data (it is, once)
   napi_async_work work;
   napi_threadsafe_function tsfn_on_connect;
   napi_threadsafe_function tsfn_on_data;
@@ -242,7 +244,6 @@ extern void expose_ziti_service_available(napi_env env, napi_value exports);
 extern void expose_ziti_services_refresh(napi_env env, napi_value exports);
 extern void expose_ziti_set_log_level(napi_env env, napi_value exports);
 extern void expose_ziti_set_logger(napi_env env, napi_value exports);
-extern void expose_ziti_connect(napi_env env, napi_value exports);
 extern void expose_get_ziti_service(napi_env env, napi_value exports);
 extern void expose_ziti_shutdown(napi_env env, napi_value exports);
 extern void expose_ziti_write(napi_env env, napi_value exports);

@@ -251,6 +251,22 @@ const express = require('express');
 A runnable version is in [samples/express-server.cjs](samples/express-server.cjs); it also answers `/whoami` with
 the caller's identity (see "Who is calling" above).
 
+# Connecting with `ziti.connect` and `ziti.httpAgent`
+
+`ziti.connect(service, callback)` calls back with a `stream.Duplex`, not a `net.Socket`: it is not backed by a file
+descriptor (an fd made by the addon means nothing to Node on Windows, where the runtime links its own C runtime), so
+it has no `fd`, and `ref()`/`unref()` do nothing: an open connection keeps the process alive, as an open `ziti.dial`
+handle does. What works on a socket works on it: `pipe`, `write`, `end`, `destroy`, `setTimeout`. `end()` half-closes,
+as on a socket: the peer sees the end after the data written, and its answer can still be read. When the peer ends its
+side, what was written still goes out before the stream ends its own and the connection closes; destroying the stream
+closes it too. A connection that fails ends with `'error'`, not `'end'`.
+
+`ziti.httpAgent` works with `http.request`, `http.get`, `https.request` and `https.get`. `fetch` ignores the `agent`
+option, so a `fetch` does not go over Ziti: use `ziti.httpRequest` or an `http`/`https` request.
+
+There is no read backpressure on `ziti.connect`, `ziti.httpAgent` or `ziti.dial`: what the peer sends is queued for
+JavaScript as it comes, so a consumer that is slower than the network makes the process grow.
+
 # API Reference
 For doc concerning API's contained in this SDK, you may be interested in this
 [SDK API Reference](API_REFERENCE.md)
