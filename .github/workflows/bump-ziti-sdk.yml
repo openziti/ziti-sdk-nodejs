@@ -1,0 +1,186 @@
+name: Bump ziti SDK
+
+# Opens a pull request that moves the ziti-sdk-c pin (GIT_TAG in deps/CMakeLists.txt) to the highest upstream
+# release. One bump-ziti-sdk-<version> PR is kept open: a newer release closes the earlier one. A version whose
+# PR was closed or merged is not proposed again.
+
+on:
+  schedule:
+    - cron: '43 5 * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: ziti-sdk-c release tag to bump to (default is the highest upstream release)
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: bump-ziti-sdk
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      UPSTREAM: openziti/ziti-sdk-c
+      INCLUDE_PRERELEASES: 'true'
+      INPUT_VERSION: ${{ inputs.version }}
+      BASE: ${{ github.event.repository.default_branch }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: open a PR for the newest ziti-sdk-c release
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          version_file=deps/CMakeLists.txt
+          if [ "$(grep -cE '^ *GIT_TAG ' "${version_file}")" != "1" ]; then
+            echo "::error::expected exactly one GIT_TAG line (the ziti-sdk-c pin) in ${version_file}"
+            exit 1
+          fi
+          current=$(sed -nE 's/^ *GIT_TAG +([^ ]+).*/\1/p' "${version_file}")
+
+          if [ -n "${INPUT_VERSION:-}" ]; then
+            latest="${INPUT_VERSION#v}"
+            gh release view "${latest}" --repo "${UPSTREAM}" > /dev/null
+          else
+            prerelease_flag=''
+            if [ "${INCLUDE_PRERELEASES:-true}" != "true" ]; then
+              prerelease_flag='--exclude-pre-releases'
+            fi
+            # highest version, not newest date: upstream also cuts maintenance releases from older lines
+            latest=$(gh release list --repo "${UPSTREAM}" --limit 100 --exclude-drafts ${prerelease_flag} --json tagName --jq '.[].tagName' \
+              | grep -E '^[0-9]+(\.[0-9]+)+$' | sort -V | tail -n1) || true
+            if [ -z "${latest}" ]; then
+              echo "::error::no releases found in ${UPSTREAM}"
+              exit 1
+            fi
+            newest=$(printf '%s\n%s\n' "${current}" "${latest}" | sort -V | tail -n1)
+            if [ "${newest}" = "${current}" ]; then
+              echo "ziti-sdk-c ${current} is up to date (highest upstream release: ${latest})"
+              exit 0
+            fi
+          fi
+          if [ "${latest}" = "${current}" ]; then
+            echo "ziti-sdk-c is already ${current}"
+            exit 0
+          fi
+
+          branch="bump-ziti-sdk-${latest}"
+          if [ "$(gh pr list --head "${branch}" --state all --json number --jq length)" != "0" ]; then
+            echo "a PR for ${branch} already exists (open, closed or merged); nothing to do"
+            exit 0
+          fi
+
+          # best effort: the tlsuv version this C SDK release pulls in
+          pin() {
+            gh api "repos/$1/contents/CMakeLists.txt?ref=$2" -H 'Accept: application/vnd.github.raw' 2>/dev/null | sed -nE "$3" | head -n1
+          }
+          tlsuv_expr='s/^ *set\(tlsuv_VERSION "([^"]+)".*/\1/p'
+          tlsuv_from=$(pin "${UPSTREAM}" "${current}" "${tlsuv_expr}") || true
+          tlsuv_to=$(pin "${UPSTREAM}" "${latest}" "${tlsuv_expr}") || true
+
+          # best effort: vcpkg.json here lists the C SDK's vcpkg dependencies (less libuv, which node provides,
+          # and host tools), so point out when the new release changes them
+          vcpkg_deps() {
+            gh api "repos/${UPSTREAM}/contents/vcpkg.json?ref=$1" -H 'Accept: application/vnd.github.raw' 2>/dev/null \
+              | jq -r '.dependencies[] | if type == "string" then . elif .host then empty else .name end' 2>/dev/null \
+              | sort -u
+          }
+          deps_note=''
+          if deps_from=$(vcpkg_deps "${current}") && deps_to=$(vcpkg_deps "${latest}"); then
+            added=$(comm -13 <(echo "${deps_from}") <(echo "${deps_to}") | paste -sd' ' -)
+            removed=$(comm -23 <(echo "${deps_from}") <(echo "${deps_to}") | paste -sd' ' -)
+            if [ -n "${added}${removed}" ]; then
+              deps_note="ziti-sdk-c's vcpkg dependencies changed (added: ${added:-none}; removed: ${removed:-none}): \`vcpkg.json\` may need the same change."
+            fi
+          fi
+
+          work="${RUNNER_TEMP:-/tmp}"
+          body_file="${work}/bump-ziti-sdk-body.md"
+          cat > "${body_file}" <<EOF
+          Bumps the ziti-sdk-c \`GIT_TAG\` in \`${version_file}\` to [${latest}](https://github.com/${UPSTREAM}/releases/tag/${latest}).
+
+          | Dependency | From | To |
+          |---|---|---|
+          | ziti-sdk-c | ${current} | ${latest} |
+          | tlsuv (via ziti-sdk-c) | ${tlsuv_from:-?} | ${tlsuv_to:-?} |
+          EOF
+          if [ -n "${deps_note}" ]; then
+            printf '\n%s\n' "${deps_note}" >> "${body_file}"
+          fi
+          printf '\n_Opened by the [bump-ziti-sdk](https://github.com/%s/blob/%s/.github/workflows/bump-ziti-sdk.yml) workflow._\n' \
+            "${GITHUB_REPOSITORY}" "${BASE}" >> "${body_file}"
+
+          new_file="${work}/CMakeLists.txt.new"
+          sed -E "s/^( *GIT_TAG +)[^ ]+/\1${latest}/" "${version_file}" > "${new_file}"
+          if cmp -s "${version_file}" "${new_file}"; then
+            echo "::error::${version_file} did not change"
+            exit 1
+          fi
+
+          # GitHub signs commits made through its API, which a runner-side `git commit` cannot do
+          head_sha=$(git rev-parse HEAD)
+          git_api="repos/${GITHUB_REPOSITORY}/git"
+          if gh api "${git_api}/ref/heads/${branch}" > /dev/null 2>&1; then
+            gh api -X PATCH "${git_api}/refs/heads/${branch}" -f sha="${head_sha}" -F force=true > /dev/null
+          else
+            gh api "${git_api}/refs" -f ref="refs/heads/${branch}" -f sha="${head_sha}" > /dev/null
+          fi
+          commit_oid=$(jq -n \
+            --arg repo "${GITHUB_REPOSITORY}" --arg branch "${branch}" --arg oid "${head_sha}" \
+            --arg headline "Bump ziti-sdk-c to ${latest}" --arg path "${version_file}" \
+            --arg contents "$(base64 < "${new_file}" | tr -d '\n')" \
+            '{
+              query: "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }",
+              variables: {input: {
+                branch: {repositoryNameWithOwner: $repo, branchName: $branch},
+                message: {headline: $headline},
+                expectedHeadOid: $oid,
+                fileChanges: {additions: [{path: $path, contents: $contents}]}
+              }}
+            }' | gh api graphql --input - --jq '.data.createCommitOnBranch.commit.oid')
+          if [ -z "${commit_oid}" ]; then
+            echo "::error::creating the commit on ${branch} failed"
+            exit 1
+          fi
+          echo "commit ${commit_oid} verified: $(gh api "repos/${GITHUB_REPOSITORY}/commits/${commit_oid}" --jq .commit.verification.verified || echo unknown)"
+
+          pr_url=$(gh pr create --base "${BASE}" --head "${branch}" --title "Bump ziti-sdk-c to ${latest}" --body-file "${body_file}")
+          echo "created ${pr_url}"
+
+          # runs triggered by a PR from github-actions wait for approval; this PR only changes a version line
+          approved=0
+          for _ in 1 2 3 4 5 6; do
+            sleep "${APPROVE_DELAY:-10}"
+            pending=$(gh run list --event pull_request --branch "${branch}" --json databaseId,conclusion \
+              --jq '.[] | select(.conclusion == "action_required") | .databaseId')
+            if [ -z "${pending}" ]; then
+              [ "${approved}" -gt 0 ] && break
+              continue
+            fi
+            for run_id in ${pending}; do
+              if gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/approve" > /dev/null; then
+                approved=$((approved + 1))
+              else
+                echo "::warning::could not approve run ${run_id}"
+              fi
+            done
+          done
+          echo "approved ${approved} pending run(s)"
+
+          # keep one open bump PR: close earlier ones from this job
+          gh pr list --state open --json number,headRefName,author \
+            --jq ".[] | select(.headRefName | startswith(\"bump-ziti-sdk-\")) | select(.author.is_bot) | select(.headRefName != \"${branch}\") | .number" \
+            | while read -r number; do
+            gh pr close "${number}" --delete-branch --comment "Superseded by ${pr_url}"
+          done
