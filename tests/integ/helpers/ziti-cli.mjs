@@ -1,7 +1,7 @@
 // Driving the `ziti edge` CLI from the integration tests (the Node counterpart of ../py/tests/util.py).
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import ziti from "../../../ziti.js";
@@ -140,4 +140,47 @@ export async function waitForTerminator(service, timeoutMs = 20000) {
         await new Promise((resolve) => setTimeout(resolve, 250));
     }
     throw new Error(`no terminator for service ${service} within ${timeoutMs} ms`);
+}
+
+/**
+ * A service that a router of the network hosts and that leads to the controller's API (host.v1: the router connects
+ * to the host and port of the controller itself), dialable by a fresh client identity at the intercept address
+ * <name>.ziti.test:`interceptPort`. Resolves once the router has bound it.
+ * @param {string} testName used to name the entities
+ * @param {{ interceptPort: number }} opts
+ * @returns {Promise<{ dir: string, service: string, client: { name: string, identity: string }, router: string,
+ *   controller: { host: string, port: number }, intercept: { host: string, port: number } }>}
+ */
+export async function setupControllerService(testName, { interceptPort }) {
+    // the routers that run a tunneler can host a service; their identity has the router's name
+    const routers = (JSON.parse(zitiEdge("list", "edge-routers", "-j")).data ?? []).filter((r) => r.isTunnelerEnabled);
+    if (routers.length === 0) throw new Error("no router of the network runs a tunneler, so none can host a service");
+    const router = routers[0].name;
+
+    const service = uniqueName(testName);
+    const dir = scratchDir("integ-net-");
+    const client = { name: `client-${service}`, identity: path.join(dir, "client.json") };
+    const clientJwt = path.join(dir, "client.jwt");
+    createIdentity(client.name, clientJwt);
+    await enrollIdentity(clientJwt, client.identity);
+
+    // where the controller is: the address its enrolled identities are given
+    const ztAPI = new URL(JSON.parse(readFileSync(client.identity, "utf8")).ztAPI);
+    const controller = { host: ztAPI.hostname, port: Number(ztAPI.port || 443) };
+    const intercept = { host: `${service}.ziti.test`, port: interceptPort };
+
+    zitiEdge("create", "config", `${service}-host`, "host.v1", JSON.stringify({
+        protocol: "tcp", address: controller.host, port: controller.port,
+    }));
+    zitiEdge("create", "config", `${service}-intercept`, "intercept.v1", JSON.stringify({
+        protocols: ["tcp"], portRanges: [{ low: intercept.port, high: intercept.port }], addresses: [intercept.host],
+    }));
+    zitiEdge("create", "service", service, "-c", `${service}-host,${service}-intercept`);
+    zitiEdge("create", "service-policy", `${service}-dial`, "Dial",
+        "--identity-roles", `@${client.name}`, "--service-roles", `@${service}`);
+    zitiEdge("create", "service-policy", `${service}-bind`, "Bind",
+        "--identity-roles", `@${router}`, "--service-roles", `@${service}`);
+
+    await waitForTerminator(service);
+    return { dir, service, client, router, controller, intercept };
 }
