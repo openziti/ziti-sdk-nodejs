@@ -93,7 +93,7 @@ typedef struct ConnAddonData {
 /**
  * 
  */
-typedef struct {
+typedef struct ListenAddonData {
   char *service_name;
   int64_t js_arb_data;
   ziti_connection server;
@@ -101,8 +101,10 @@ typedef struct {
   // The only threadsafe function of a listener: what it tells JavaScript (on_listen, on_listen_client,
   // on_listen_client_connect, on_listen_client_data) goes through it, in the order the SDK reported it. A threadsafe
   // function of each would not do: the runtime does not order the calls of one against those of another, and the
-  // data of a client may be delivered before its accept.
+  // data of a client may be delivered before its accept. NULL once it is released.
   napi_threadsafe_function tsfn_events;
+  bool closing; // ziti_close() was called for the listener
+  struct ListenAddonData *next; // ziti_listen.c: the listeners that the SDK has not closed yet
 } ListenAddonData;
 
 /**
@@ -236,11 +238,17 @@ extern int64_t conn_handle_of(ziti_connection conn);
 extern ziti_connection conn_handle_lookup(int64_t handle);
 extern void conn_handle_release(ziti_connection conn);
 extern void conn_handles_clear(void);
+// calls cb for every connection that has a handle; cb must not register or release handles
+extern void conn_handles_foreach(void (*cb)(ziti_connection conn, void *ctx), void *ctx);
 extern void expose_ziti_enroll(napi_env env, napi_value exports);
 extern void expose_ziti_sdk_version(napi_env env, napi_value exports);
 extern void expose_ziti_init(napi_env env, napi_value exports);
 extern void expose_ziti_init_external_auth(napi_env env, napi_value exports);
 extern void expose_ziti_listen(napi_env env, napi_value exports);
+// ziti_listen.c: closes every listener and the clients of theirs that JavaScript has not closed, and releases their
+// threadsafe functions. For ztx_shutdown(), before the handles are cleared: the SDK tells a listener of the shutdown
+// only when it is bound on a channel, and JavaScript cannot close a client after it.
+extern void listeners_shutdown(void);
 extern void expose_ziti_service_available(napi_env env, napi_value exports);
 extern void expose_ziti_services_refresh(napi_env env, napi_value exports);
 extern void expose_ziti_set_log_level(napi_env env, napi_value exports);

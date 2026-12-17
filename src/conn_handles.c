@@ -74,6 +74,12 @@ void conn_handle_release(ziti_connection conn) {
   free(e);
 }
 
+void conn_handles_foreach(void (*cb)(ziti_connection conn, void *ctx), void *ctx) {
+  MODEL_MAP_FOR(it, by_conn) {
+    cb(((HandleEntry*) model_map_it_value(it))->conn, ctx);
+  }
+}
+
 void conn_handles_clear(void) {
   model_map_clear(&by_handle, NULL);
   model_map_clear(&by_conn, free);

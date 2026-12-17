@@ -489,6 +489,9 @@ static napi_value ztx_shutdown(napi_env env, napi_callback_info info) {
         ziti_context local_ztx = ztx;
         ztx = NULL;
 
+        // listeners and the clients they accepted are closed by nobody else: this needs the handles
+        listeners_shutdown();
+
         // the connections of the context go with it: no handle of them is good any more
         conn_handles_clear();
 

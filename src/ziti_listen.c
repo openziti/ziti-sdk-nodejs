@@ -114,6 +114,12 @@ static void listen_callbacks_finalize(napi_env env, void* data, void* hint) {
  * one threadsafe function, so that JavaScript is told in the order the SDK told us.
  */
 static void post_listen_event(ListenAddonData* addon_data, int kind, void* payload) {
+  // released at the shutdown (listeners_shutdown): JavaScript is not told any more
+  if (addon_data->tsfn_events == NULL) {
+    free_event_payload(kind, payload);
+    return;
+  }
+
   ListenEvent* event = malloc(sizeof(*event));
   if (event == NULL) {
     ZITI_NODEJS_LOG(ERROR, "Unable to allocate a listen event");
@@ -587,6 +593,76 @@ static void CallJs_on_listen_client(napi_env env, napi_value js_cb, void* contex
 
 
 /**
+ * Called by the SDK when a listener is closed, which it does once the listener is unbound and every client it accepted
+ * is closed: nothing will use the add-on data of the listener or tell JavaScript about it any more. The threadsafe
+ * function keeps the process alive until it is released, and delivers the events that are still queued first.
+ */
+// The listeners that the SDK has not closed yet, linked through ListenAddonData.next, so that the shutdown can close
+// them (listeners_shutdown). All of this runs on the loop thread.
+static ListenAddonData* listeners = NULL;
+
+// The threadsafe function keeps the process alive until it is released, and delivers the events that are still queued
+// first.
+static void release_listen_tsfn(ListenAddonData* addon_data) {
+  if (addon_data->tsfn_events != NULL) {
+    napi_release_threadsafe_function(addon_data->tsfn_events, napi_tsfn_release);
+    addon_data->tsfn_events = NULL;
+  }
+}
+
+static void on_listener_closed(ziti_connection serv) {
+  ListenAddonData* addon_data = (ListenAddonData*) ziti_conn_data(serv);
+  for (ListenAddonData** p = &listeners; *p != NULL; p = &(*p)->next) {
+    if (*p == addon_data) {
+      *p = addon_data->next;
+      break;
+    }
+  }
+  release_listen_tsfn(addon_data);
+  free(addon_data->service_name);
+  free(addon_data);
+}
+
+// Once: the SDK frees the listener after it has called on_listener_closed, and that cannot happen before this.
+static void close_listener(ListenAddonData* addon_data) {
+  if (addon_data->closing) return;
+  addon_data->closing = true;
+  ziti_close(addon_data->server, on_listener_closed);
+}
+
+static ListenAddonData* find_listener(const void* addon_data) {
+  for (ListenAddonData* l = listeners; l != NULL; l = l->next) {
+    if (l == addon_data) return l;
+  }
+  return NULL;
+}
+
+// conn_handles_foreach: a connection whose data is a listener's is a client that it accepted and JavaScript holds.
+// Its handle is left alone: the shutdown clears them all next.
+static void close_listener_client(ziti_connection conn, void* ctx) {
+  (void) ctx;
+  if (find_listener(ziti_conn_data(conn)) != NULL) {
+    ziti_close(conn, NULL);
+  }
+}
+
+/**
+ * Called by ztx_shutdown() before ziti_shutdown() and before the handles are cleared. Without it a listener is closed
+ * only when the SDK tells it that Ziti is disabled, which it does only for a listener that is bound on a channel, and
+ * a listener that is closed waits for the clients it accepted, which JavaScript can no longer close once its handles
+ * are cleared. The threadsafe functions are released here, not when the SDK has closed the listener: the context may
+ * be freed before it reaps the listener, and the process has to be able to end either way.
+ */
+void listeners_shutdown(void) {
+  conn_handles_foreach(close_listener_client, NULL);
+  for (ListenAddonData* l = listeners; l != NULL; l = l->next) {
+    close_listener(l);
+    release_listen_tsfn(l);
+  }
+}
+
+
+/**
  * 
  */
 void on_listen_client(ziti_connection serv, ziti_connection client, int status, const ziti_client_ctx *clt_ctx) {
@@ -595,6 +671,12 @@ void on_listen_client(ziti_connection serv, ziti_connection client, int status, 
 
   ListenAddonData* addon_data = (ListenAddonData*) ziti_conn_data(serv);
   int64_t handle = 0;
+
+  if (status == ZITI_OK && addon_data->closing) {
+    // the listener is going: nobody would accept or close the client
+    ziti_close(client, NULL);
+    return;
+  }
 
   if (status == ZITI_OK) {
 
@@ -646,7 +728,12 @@ void on_listen_client(ziti_connection serv, ziti_connection client, int status, 
   // The call into JavaScript will not have happened 
   // when this function returns, but it will be queued.
   post_listen_event(addon_data, LISTEN_EVENT_CLIENT, item);
-  
+
+  // The SDK tells the listener once that Ziti is disabled (there is no client then), and expects it to be closed.
+  // Nothing follows: the listener is closed when the clients it accepted are, and then it is released.
+  if (status == ZITI_DISABLED) {
+    close_listener(addon_data);
+  }
 }
 
 
@@ -662,13 +749,18 @@ void on_listen(ziti_connection serv, int status) {
   }
   else {
     ZITI_NODEJS_LOG(DEBUG, "on_listen: failed to bind to service[%s]\n", addon_data->service_name );
-    ziti_close(serv, NULL);
   }
 
   // Initiate the call into the JavaScript callback. 
   // The call into JavaScript will not have happened 
   // when this function returns, but it will be queued.
   post_listen_event(addon_data, LISTEN_EVENT_LISTEN, (void*)(int64_t)status);   // Send the status over to the JS callback
+
+  // A listener that is not bound is of no use: closing it releases what it holds, and the process may end. This has
+  // to be the last thing here, the add-on data goes with the close.
+  if (status != ZITI_OK) {
+    close_listener(addon_data);
+  }
 }
 
 
@@ -709,6 +801,7 @@ napi_value _ziti_listen(napi_env env, const napi_callback_info info) {
   status = napi_get_cb_info(env, info, &argc, args, NULL, NULL);
   if (status != napi_ok) {
     napi_throw_error(env, NULL, "Failed to parse arguments");
+    return NULL;
   }
 
   if (argc < 6) {
@@ -722,19 +815,30 @@ napi_value _ziti_listen(napi_env env, const napi_callback_info info) {
   status = napi_get_value_string_utf8(env, args[0], ServiceName, 256, &result);
   if (status != napi_ok) {
     napi_throw_error(env, NULL, "Failed to get Service Name");
+    return NULL;
   }
   ZITI_NODEJS_LOG(DEBUG, "ServiceName: %s", ServiceName);
-
-  ListenAddonData* addon_data = memset(malloc(sizeof(*addon_data)), 0, sizeof(*addon_data));
 
   // Obtain (optional) arbitrary-data value
   int64_t js_arb_data;
   status = napi_get_value_int64(env, args[1], &js_arb_data);
   if (status != napi_ok) {
     napi_throw_error(env, NULL, "Failed to get js_arb_data");
+    return NULL;
+  }
+  ZITI_NODEJS_LOG(DEBUG, "js_arb_data: %lld", (long long)js_arb_data);
+
+  if (ztx == NULL) {
+    napi_throw_error(env, "EINVAL", "ziti.init has to complete before ziti.listen");
+    return NULL;
+  }
+
+  ListenAddonData* addon_data = calloc(1, sizeof(*addon_data));
+  if (addon_data == NULL) {
+    napi_throw_error(env, "ENOMEM", "Unable to allocate the listener");
+    return NULL;
   }
   addon_data->js_arb_data = js_arb_data;
-  ZITI_NODEJS_LOG(DEBUG, "js_arb_data: %lld", (long long)js_arb_data);
 
   if (create_listen_tsfn(env, &args[2], addon_data) != napi_ok) {
     free(addon_data);
@@ -748,8 +852,15 @@ napi_value _ziti_listen(napi_env env, const napi_callback_info info) {
   addon_data->service_name = strdup(ServiceName);
   int rc = ziti_conn_init(ztx, &addon_data->server, addon_data);
   if (rc != ZITI_OK) {
+    // nothing was listening: the threadsafe function has nothing to tell, and goes with what it holds
+    napi_release_threadsafe_function(addon_data->tsfn_events, napi_tsfn_release);
+    free(addon_data->service_name);
+    free(addon_data);
     napi_throw_error(env, NULL, "failure in 'ziti_conn_init");
+    return NULL;
   }
+  addon_data->next = listeners;
+  listeners = addon_data;
 
   // Start listening
   ZITI_NODEJS_LOG(DEBUG, "calling ziti_listen_with_options: %p, addon_data: %p", ztx, addon_data);
