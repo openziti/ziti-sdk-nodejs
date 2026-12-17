@@ -13,14 +13,15 @@ const EXIT_MS = 5000; // from the probe's DONE to the end of the process
  * Runs a scenario of exit-probe.mjs against `net`.
  * @param {string} scenario
  * @param {import("./ziti-cli.mjs").Network} net
- * @param {{ service?: string, on?: Record<string, () => void> }} [opts] `service`: dial this instead of net.service;
- *   `on`: called, once, when the probe prints the line it is keyed by
+ * @param {{ service?: string, identity?: string, on?: Record<string, () => void> }} [opts] `service`: use this instead
+ *   of net.service; `identity`: the identity file to run as, net.client.identity by default; `on`: called, once, when
+ *   the probe prints the line it is keyed by
  * @returns {Promise<{ code: number|null, signal: string|null, done: boolean, out: string }>} `done`: the probe
  *   printed DONE; a process killed after that did not end by itself
  */
-export function runProbe(scenario, net, { service = net.service, on = {} } = {}) {
+export function runProbe(scenario, net, { service = net.service, identity = net.client.identity, on = {} } = {}) {
     return new Promise((resolve) => {
-        const child = spawn(process.execPath, [probe, scenario, net.client.identity, service],
+        const child = spawn(process.execPath, [probe, scenario, identity, service],
             { stdio: ["ignore", "pipe", "pipe"] });
         let out = "";
         let done = false;
