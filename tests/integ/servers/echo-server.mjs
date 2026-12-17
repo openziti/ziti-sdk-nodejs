@@ -1,6 +1,8 @@
 // Echo server bound to a Ziti service: writes back whatever a client sends, and closes the connection when the client is done.
 // Usage: node echo-server.mjs <identity.json> <service>
 // Prints READY on its own line once the service is bound (the launcher in ../helpers/servers.mjs waits for it).
+// Answers "RSS?" with "RSS <bytes>\n", its own resident size, after a garbage collection when it was started with
+// --expose-gc (see ../listener-memory.test.mjs).
 import ziti from "../../../ziti.js";
 
 const [identity, service] = process.argv.slice(2);
@@ -62,7 +64,10 @@ ziti.listen(service, 1,
     () => {}, // that client's connection is accepted
     (item) => {
         // item = { client, js_arb_data, app_data }; app_data is missing when the client goes away
-        if (item.app_data) {
+        if (item.app_data?.toString() === "RSS?") {
+            globalThis.gc?.(); // the buffers of what came in are freed by the collector, which is not what is measured
+            write(item.client, Buffer.from(`RSS ${process.memoryUsage().rss}\n`));
+        } else if (item.app_data) {
             write(item.client, item.app_data);
         } else {
             ended.add(item.client);

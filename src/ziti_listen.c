@@ -31,6 +31,108 @@ typedef struct OnClientItem {
 } OnClientItem;
 
 
+// What a listener tells JavaScript, in the order it is posted: the kinds are the indexes of the callbacks that were
+// given to ziti.listen
+enum {
+  LISTEN_EVENT_LISTEN = 0,
+  LISTEN_EVENT_CLIENT,
+  LISTEN_EVENT_CLIENT_CONNECT,
+  LISTEN_EVENT_CLIENT_DATA,
+  LISTEN_EVENT_COUNT
+};
+
+// The callbacks of a listener, held for as long as its threadsafe function: it calls them (see CallJs_listen_event)
+typedef struct ListenCallbacks {
+  napi_ref refs[LISTEN_EVENT_COUNT];
+} ListenCallbacks;
+
+typedef struct ListenEvent {
+  int kind;
+  void* payload;
+} ListenEvent;
+
+static void CallJs_on_listen(napi_env env, napi_value js_cb, void* context, void* data);
+static void CallJs_on_listen_client(napi_env env, napi_value js_cb, void* context, void* data);
+static void CallJs_on_listen_client_connect(napi_env env, napi_value js_cb, void* context, void* data);
+static void CallJs_on_listen_client_data(napi_env env, napi_value js_cb, void* context, void* data);
+
+// What the event of a client carries (everything but the listen status, which is a number in the pointer): the handlers
+// copy what JavaScript gets, so the item is freed with the event.
+static void free_event_payload(int kind, void* payload) {
+  if (kind == LISTEN_EVENT_LISTEN || payload == NULL) return;
+  OnClientItem* item = (OnClientItem*)payload;
+  free(item->caller_id);
+  free(item->app_data);
+  free(item);
+}
+
+/**
+ * Runs on the JS thread for every event of a listener, and passes it on to the callback of its kind.
+ *
+ * When the threadsafe function is finalized, Node.js runs listen_callbacks_finalize first and then calls this function
+ * for each event still queued, with env == NULL. context then points at callbacks that are already freed, so it must
+ * not be read when env is NULL (the handlers do not use it).
+ */
+static void CallJs_listen_event(napi_env env, napi_value js_cb, void* context, void* data) {
+  (void) js_cb;
+  ListenEvent* event = (ListenEvent*)data;
+  ListenCallbacks* callbacks = (ListenCallbacks*)context;
+
+  // env is NULL when Node.js is in its cleanup phase; the handlers then only free what the event carries
+  napi_value callback = NULL;
+  if (env != NULL && napi_get_reference_value(env, callbacks->refs[event->kind], &callback) != napi_ok) {
+    env = NULL;
+  }
+
+  switch (event->kind) {
+    case LISTEN_EVENT_LISTEN:         CallJs_on_listen(env, callback, context, event->payload); break;
+    case LISTEN_EVENT_CLIENT:         CallJs_on_listen_client(env, callback, context, event->payload); break;
+    case LISTEN_EVENT_CLIENT_CONNECT: CallJs_on_listen_client_connect(env, callback, context, event->payload); break;
+    case LISTEN_EVENT_CLIENT_DATA:    CallJs_on_listen_client_data(env, callback, context, event->payload); break;
+  }
+  free_event_payload(event->kind, event->payload);
+  free(event);
+}
+
+/**
+ * The listener's threadsafe function is being finalized: Node.js calls this before it empties the queue, so calls that
+ * are still queued reach CallJs_listen_event with env == NULL after the callbacks are freed here.
+ */
+static void listen_callbacks_finalize(napi_env env, void* data, void* hint) {
+  (void) hint;
+  ListenCallbacks* callbacks = (ListenCallbacks*)data;
+  for (int i = 0; i < LISTEN_EVENT_COUNT; i++) {
+    if (callbacks->refs[i] != NULL) {
+      napi_delete_reference(env, callbacks->refs[i]);
+    }
+  }
+  free(callbacks);
+}
+
+/**
+ * Tells JavaScript about something that happened to the listener or to one of its clients. Everything goes through
+ * one threadsafe function, so that JavaScript is told in the order the SDK told us.
+ */
+static void post_listen_event(ListenAddonData* addon_data, int kind, void* payload) {
+  ListenEvent* event = malloc(sizeof(*event));
+  if (event == NULL) {
+    ZITI_NODEJS_LOG(ERROR, "Unable to allocate a listen event");
+    free_event_payload(kind, payload);
+    return;
+  }
+  event->kind = kind;
+  event->payload = payload;
+
+  // The call into JavaScript will not have happened when this function returns, but it will be queued.
+  napi_status nstatus = napi_call_threadsafe_function(addon_data->tsfn_events, event, napi_tsfn_blocking);
+  if (nstatus != napi_ok) {
+    ZITI_NODEJS_LOG(ERROR, "Unable to napi_call_threadsafe_function");
+    free_event_payload(kind, payload);
+    free(event);
+  }
+}
+
+
 /**
  * This function is responsible for calling the JavaScript 'on_listen_client_data' callback function 
  * that was specified when the ziti_listen(...) was called from JavaScript.
@@ -161,13 +263,7 @@ static ssize_t on_listen_client_data(ziti_connection client, const uint8_t *data
   // Initiate the call into the JavaScript callback. 
   // The call into JavaScript will not have happened 
   // when this function returns, but it will be queued.
-  napi_status nstatus = napi_call_threadsafe_function(
-      addon_data->tsfn_on_listen_client_data,        
-      item,  // Send the status we received over to the JS callback
-      napi_tsfn_blocking);
-  if (nstatus != napi_ok) {
-    ZITI_NODEJS_LOG(ERROR, "Unable to napi_call_threadsafe_function");
-  }
+  post_listen_event(addon_data, LISTEN_EVENT_CLIENT_DATA, item);
 
   return len;
 }
@@ -278,9 +374,7 @@ static void CallJs_on_listen_client_connect(napi_env env, napi_value js_cb, void
     }
 
   }
-
-  free(item->caller_id);
-  free(item);
+  // the item is freed with the event (see CallJs_listen_event)
 }
 
 static void on_listen_client_connect(ziti_connection client, int status) {
@@ -305,13 +399,7 @@ static void on_listen_client_connect(ziti_connection client, int status) {
   // Initiate the call into the JavaScript callback. 
   // The call into JavaScript will not have happened 
   // when this function returns, but it will be queued.
-  napi_status nstatus = napi_call_threadsafe_function(
-      addon_data->tsfn_on_listen_client_connect,        
-      item,  // Send the status we received over to the JS callback
-      napi_tsfn_blocking);
-  if (nstatus != napi_ok) {
-    ZITI_NODEJS_LOG(ERROR, "Unable to napi_call_threadsafe_function");
-  }
+  post_listen_event(addon_data, LISTEN_EVENT_CLIENT_CONNECT, item);
 
 }
 
@@ -505,8 +593,6 @@ void on_listen_client(ziti_connection serv, ziti_connection client, int status, 
 
   ZITI_NODEJS_LOG(INFO, "on_listen_client: client: %p, status: %d, clt_ctx: %p", client, status, clt_ctx);
 
-  napi_status nstatus;
-
   ListenAddonData* addon_data = (ListenAddonData*) ziti_conn_data(serv);
   int64_t handle = 0;
 
@@ -559,13 +645,7 @@ void on_listen_client(ziti_connection serv, ziti_connection client, int status, 
   // Initiate the call into the JavaScript callback. 
   // The call into JavaScript will not have happened 
   // when this function returns, but it will be queued.
-  nstatus = napi_call_threadsafe_function(
-      addon_data->tsfn_on_listen_client,        
-      item,  // Send the client ctx we received over to the JS callback
-      napi_tsfn_blocking);
-  if (nstatus != napi_ok) {
-    ZITI_NODEJS_LOG(ERROR, "Unable to napi_call_threadsafe_function");
-  }
+  post_listen_event(addon_data, LISTEN_EVENT_CLIENT, item);
   
 }
 
@@ -574,7 +654,6 @@ void on_listen_client(ziti_connection serv, ziti_connection client, int status, 
  * 
  */
 void on_listen(ziti_connection serv, int status) {
-  napi_status nstatus;
 
   ListenAddonData* addon_data = (ListenAddonData*) ziti_conn_data(serv);
 
@@ -589,15 +668,35 @@ void on_listen(ziti_connection serv, int status) {
   // Initiate the call into the JavaScript callback. 
   // The call into JavaScript will not have happened 
   // when this function returns, but it will be queued.
-  nstatus = napi_call_threadsafe_function(
-      addon_data->tsfn_on_listen,
-      (void*)(int64_t)status,   // Send the status over to the JS callback
-      napi_tsfn_blocking);
-  if (nstatus != napi_ok) {
-    ZITI_NODEJS_LOG(ERROR, "Unable to napi_call_threadsafe_function");
-  }
+  post_listen_event(addon_data, LISTEN_EVENT_LISTEN, (void*)(int64_t)status);   // Send the status over to the JS callback
 }
 
+
+/**
+ * Makes the threadsafe function of a listener for the four callbacks that were given to ziti.listen. It owns the
+ * references to the callbacks, and lets go of them when it ends.
+ */
+static napi_status create_listen_tsfn(napi_env env, napi_value* callbacks_js, ListenAddonData* addon_data) {
+  ListenCallbacks* callbacks = calloc(1, sizeof(*callbacks));
+  napi_status status = napi_ok;
+  for (int i = 0; i < LISTEN_EVENT_COUNT && status == napi_ok; i++) {
+    status = napi_create_reference(env, callbacks_js[i], 1, &callbacks->refs[i]);
+  }
+
+  napi_value work_name;
+  if (status == napi_ok) {
+    status = napi_create_string_utf8(env, "N-API listen", NAPI_AUTO_LENGTH, &work_name);
+  }
+  if (status == napi_ok) {
+    status = napi_create_threadsafe_function(env, callbacks_js[LISTEN_EVENT_LISTEN], NULL, work_name, 0, 1,
+                                             callbacks, listen_callbacks_finalize, callbacks,
+                                             CallJs_listen_event, &addon_data->tsfn_events);
+  }
+  if (status != napi_ok) {
+    listen_callbacks_finalize(env, callbacks, NULL);
+  }
+  return status;
+}
 
 /**
  * 
@@ -637,130 +736,10 @@ napi_value _ziti_listen(napi_env env, const napi_callback_info info) {
   addon_data->js_arb_data = js_arb_data;
   ZITI_NODEJS_LOG(DEBUG, "js_arb_data: %lld", (long long)js_arb_data);
 
-  // Obtain ptr to JS 'on_listen' callback function
-  napi_value js_on_listen = args[2];
-  napi_value work_name_listen;
-
-  // Create a string to describe this asynchronous operation.
-  status = napi_create_string_utf8(
-    env,
-    "N-API on_listen",
-    NAPI_AUTO_LENGTH,
-    &work_name_listen);
-  if (status != napi_ok) {
-    napi_throw_error(env, NULL, "Unable to napi_create_string_utf8");
-  }
-
-  // Convert the callback retrieved from JavaScript into a thread-safe function (tsfn) 
-  // which we can call from a worker thread.
-  status = napi_create_threadsafe_function(
-      env,
-      js_on_listen,
-      NULL,
-      work_name_listen,
-      0,
-      1,
-      NULL,
-      NULL,
-      NULL,
-      CallJs_on_listen,
-      &(addon_data->tsfn_on_listen));
-  if (status != napi_ok) {
+  if (create_listen_tsfn(env, &args[2], addon_data) != napi_ok) {
+    free(addon_data);
     napi_throw_error(env, NULL, "Unable to napi_create_threadsafe_function");
-  }
-
-  // Obtain ptr to JS 'on_listen_client' callback function
-  napi_value js_on_listen_client = args[3];
-  napi_value work_name_client;
-
-  // Create a string to describe this asynchronous operation.
-  status = napi_create_string_utf8(
-    env,
-    "N-API on_listen_client",
-    NAPI_AUTO_LENGTH,
-    &work_name_client);
-  if (status != napi_ok) {
-    napi_throw_error(env, NULL, "Unable to napi_create_string_utf8");
-  }
-
-  // Convert the callback retrieved from JavaScript into a thread-safe function (tsfn) 
-  // which we can call from a worker thread.
-  status = napi_create_threadsafe_function(
-      env,
-      js_on_listen_client,
-      NULL,
-      work_name_client,
-      0,
-      1,
-      NULL,
-      NULL,
-      NULL,
-      CallJs_on_listen_client,
-      &(addon_data->tsfn_on_listen_client));
-  if (status != napi_ok) {
-    napi_throw_error(env, NULL, "Unable to napi_create_threadsafe_function");
-  }
-
-  // Obtain ptr to JS 'on_listen_client_connect' callback function
-  napi_value js_on_listen_client_connect = args[4];
-
-  // Create a string to describe this asynchronous operation.
-  status = napi_create_string_utf8(
-    env,
-    "N-API on_listen_client_connect",
-    NAPI_AUTO_LENGTH,
-    &work_name_client);
-  if (status != napi_ok) {
-    napi_throw_error(env, NULL, "Unable to napi_create_string_utf8");
-  }
-
-  // Convert the callback retrieved from JavaScript into a thread-safe function (tsfn) 
-  // which we can call from a worker thread.
-  status = napi_create_threadsafe_function(
-      env,
-      js_on_listen_client_connect,
-      NULL,
-      work_name_client,
-      0,
-      1,
-      NULL,
-      NULL,
-      NULL,
-      CallJs_on_listen_client_connect,
-      &(addon_data->tsfn_on_listen_client_connect));
-  if (status != napi_ok) {
-    napi_throw_error(env, NULL, "Unable to napi_create_threadsafe_function");
-  }
-
-  // Obtain ptr to JS 'on_listen_client_data' callback function
-  napi_value js_on_listen_client_data = args[5];
-
-  // Create a string to describe this asynchronous operation.
-  status = napi_create_string_utf8(
-    env,
-    "N-API on_listen_client_data",
-    NAPI_AUTO_LENGTH,
-    &work_name_client);
-  if (status != napi_ok) {
-    napi_throw_error(env, NULL, "Unable to napi_create_string_utf8");
-  }
-
-  // Convert the callback retrieved from JavaScript into a thread-safe function (tsfn) 
-  // which we can call from a worker thread.
-  status = napi_create_threadsafe_function(
-      env,
-      js_on_listen_client_data,
-      NULL,
-      work_name_client,
-      0,
-      1,
-      NULL,
-      NULL,
-      NULL,
-      CallJs_on_listen_client_data,
-      &(addon_data->tsfn_on_listen_client_data));
-  if (status != napi_ok) {
-    napi_throw_error(env, NULL, "Unable to napi_create_threadsafe_function");
+    return NULL;
   }
 
   // Init a Ziti connection object, and attach our add-on data to it so we can 

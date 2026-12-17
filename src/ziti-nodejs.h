@@ -98,10 +98,11 @@ typedef struct {
   int64_t js_arb_data;
   ziti_connection server;
   napi_async_work work;
-  napi_threadsafe_function tsfn_on_listen;
-  napi_threadsafe_function tsfn_on_listen_client;
-  napi_threadsafe_function tsfn_on_listen_client_connect;
-  napi_threadsafe_function tsfn_on_listen_client_data;
+  // The only threadsafe function of a listener: what it tells JavaScript (on_listen, on_listen_client,
+  // on_listen_client_connect, on_listen_client_data) goes through it, in the order the SDK reported it. A threadsafe
+  // function of each would not do: the runtime does not order the calls of one against those of another, and the
+  // data of a client may be delivered before its accept.
+  napi_threadsafe_function tsfn_events;
 } ListenAddonData;
 
 /**
