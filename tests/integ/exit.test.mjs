@@ -45,4 +45,15 @@ test.suite("a process that used the Ziti API exits by itself", () => {
         const net = await start(t);
         assertExitedByItself(await runProbe("dial-fails", net, { service: `${net.service}-missing` }));
     });
+
+    // the listener has its own threadsafe function (see ../../src/ziti_listen.c); no server fixture, the probe binds
+    test("after a ziti.listen that is shut down while it listens", async (t) => {
+        const net = await setupNetwork(t.name);
+        assertExitedByItself(await runProbe("listen", net, { identity: net.server.identity }));
+    });
+
+    test("after a ziti.listen that failed", async (t) => {
+        const net = await setupNetwork(t.name);
+        assertExitedByItself(await runProbe("listen-fails", net, { service: `${net.service}-missing` }));
+    });
 });

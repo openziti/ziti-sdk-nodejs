@@ -70,7 +70,23 @@ async function rejected(...args) {
     throw new Error(`expected the request to be rejected: ${JSON.stringify(args[0])}`);
 }
 
+/** ziti.listen as a promise of the status that on_listen reports (0 once bound) */
+const listen = (name) => new Promise((resolve) => ziti.listen(name, 1, resolve, () => {}, () => {}, () => {}));
+
 const scenarios = {
+    // run with the identity of the server (see ../exit.test.mjs): the service is bound, and the context is shut down
+    // while the listener is up. The SDK reports a bind at once, before it has the router's channel, and tells a
+    // listener that Ziti is shut down only once it is bound on a channel, hence the wait.
+    "listen": async () => {
+        const status = await listen(service);
+        if (status !== 0) throw new Error(`could not bind ${service}: ${status}`);
+        await sleep(2000);
+    },
+    // the service is not there: the bind fails, and JavaScript has no connection to close
+    "listen-fails": async () => {
+        const status = await listen(service);
+        if (status === 0) throw new Error(`expected the bind of ${service} to fail`);
+    },
     "service-available": async () => {
         await new Promise((resolve) => ziti.serviceAvailable(service, resolve));
     },

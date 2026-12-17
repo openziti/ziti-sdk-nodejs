@@ -587,6 +587,19 @@ static void CallJs_on_listen_client(napi_env env, napi_value js_cb, void* contex
 
 
 /**
+ * Called by the SDK when a listener is closed, which it does once the listener is unbound and every client it accepted
+ * is closed: nothing will use the add-on data of the listener or tell JavaScript about it any more. The threadsafe
+ * function keeps the process alive until it is released, and delivers the events that are still queued first.
+ */
+static void on_listener_closed(ziti_connection serv) {
+  ListenAddonData* addon_data = (ListenAddonData*) ziti_conn_data(serv);
+  napi_release_threadsafe_function(addon_data->tsfn_events, napi_tsfn_release);
+  free(addon_data->service_name);
+  free(addon_data);
+}
+
+
+/**
  * 
  */
 void on_listen_client(ziti_connection serv, ziti_connection client, int status, const ziti_client_ctx *clt_ctx) {
@@ -646,7 +659,12 @@ void on_listen_client(ziti_connection serv, ziti_connection client, int status, 
   // The call into JavaScript will not have happened 
   // when this function returns, but it will be queued.
   post_listen_event(addon_data, LISTEN_EVENT_CLIENT, item);
-  
+
+  // The SDK tells the listener once that Ziti is disabled (there is no client then), and expects it to be closed.
+  // Nothing follows: the listener is closed when the clients it accepted are, and then it is released.
+  if (status == ZITI_DISABLED) {
+    ziti_close(serv, on_listener_closed);
+  }
 }
 
 
@@ -662,13 +680,18 @@ void on_listen(ziti_connection serv, int status) {
   }
   else {
     ZITI_NODEJS_LOG(DEBUG, "on_listen: failed to bind to service[%s]\n", addon_data->service_name );
-    ziti_close(serv, NULL);
   }
 
   // Initiate the call into the JavaScript callback. 
   // The call into JavaScript will not have happened 
   // when this function returns, but it will be queued.
   post_listen_event(addon_data, LISTEN_EVENT_LISTEN, (void*)(int64_t)status);   // Send the status over to the JS callback
+
+  // A listener that is not bound is of no use: closing it releases what it holds, and the process may end. This has
+  // to be the last thing here, the add-on data goes with the close.
+  if (status != ZITI_OK) {
+    ziti_close(serv, on_listener_closed);
+  }
 }
 
 
@@ -709,6 +732,7 @@ napi_value _ziti_listen(napi_env env, const napi_callback_info info) {
   status = napi_get_cb_info(env, info, &argc, args, NULL, NULL);
   if (status != napi_ok) {
     napi_throw_error(env, NULL, "Failed to parse arguments");
+    return NULL;
   }
 
   if (argc < 6) {
@@ -722,19 +746,30 @@ napi_value _ziti_listen(napi_env env, const napi_callback_info info) {
   status = napi_get_value_string_utf8(env, args[0], ServiceName, 256, &result);
   if (status != napi_ok) {
     napi_throw_error(env, NULL, "Failed to get Service Name");
+    return NULL;
   }
   ZITI_NODEJS_LOG(DEBUG, "ServiceName: %s", ServiceName);
-
-  ListenAddonData* addon_data = memset(malloc(sizeof(*addon_data)), 0, sizeof(*addon_data));
 
   // Obtain (optional) arbitrary-data value
   int64_t js_arb_data;
   status = napi_get_value_int64(env, args[1], &js_arb_data);
   if (status != napi_ok) {
     napi_throw_error(env, NULL, "Failed to get js_arb_data");
+    return NULL;
+  }
+  ZITI_NODEJS_LOG(DEBUG, "js_arb_data: %lld", (long long)js_arb_data);
+
+  if (ztx == NULL) {
+    napi_throw_error(env, "EINVAL", "ziti.init has to complete before ziti.listen");
+    return NULL;
+  }
+
+  ListenAddonData* addon_data = calloc(1, sizeof(*addon_data));
+  if (addon_data == NULL) {
+    napi_throw_error(env, "ENOMEM", "Unable to allocate the listener");
+    return NULL;
   }
   addon_data->js_arb_data = js_arb_data;
-  ZITI_NODEJS_LOG(DEBUG, "js_arb_data: %lld", (long long)js_arb_data);
 
   if (create_listen_tsfn(env, &args[2], addon_data) != napi_ok) {
     free(addon_data);
@@ -748,7 +783,12 @@ napi_value _ziti_listen(napi_env env, const napi_callback_info info) {
   addon_data->service_name = strdup(ServiceName);
   int rc = ziti_conn_init(ztx, &addon_data->server, addon_data);
   if (rc != ZITI_OK) {
+    // nothing was listening: the threadsafe function has nothing to tell, and goes with what it holds
+    napi_release_threadsafe_function(addon_data->tsfn_events, napi_tsfn_release);
+    free(addon_data->service_name);
+    free(addon_data);
     napi_throw_error(env, NULL, "failure in 'ziti_conn_init");
+    return NULL;
   }
 
   // Start listening
