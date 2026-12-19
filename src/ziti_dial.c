@@ -86,9 +86,15 @@ int dial_close(ziti_connection conn) {
 }
 
 
+long on_data(struct ziti_conn *conn, const unsigned char *buf, long len);
+
 /**
  * This function is responsible for calling the JavaScript 'connect' callback function 
  * that was specified when the ziti_dial(...) was called from JavaScript.
+ *
+ * The connection has no data callback until that function has returned, so what the service sends in the
+ * meantime is held by the SDK, and JavaScript gets the connection before its data (the two are separate
+ * threadsafe functions, and Node does not order calls across them).
  */
 static void CallJs_on_connect(napi_env env, napi_value js_cb, void* context, void* data) {
   napi_status status;
@@ -140,6 +146,19 @@ static void CallJs_on_connect(napi_env env, napi_value js_cb, void* context, voi
     ZITI_NODEJS_LOG(INFO, "returned from JS callback...");
     if (status != napi_ok) {
       napi_throw_error(env, NULL, "Unable to napi_call_function");
+    }
+
+    if (NULL != data) {
+      // the JavaScript callback has had the connection: now the data may come. The connection is gone when that
+      // callback closed it, or the SDK did.
+      ziti_connection conn = conn_handle_lookup(*(int64_t*)data);
+      if (conn != NULL) {
+        int rc = ziti_conn_set_data_cb(conn, on_data);
+        if (rc != ZITI_OK) {
+          // the peer ended the connection while it had no data callback: tell on_data what it would have been told
+          on_data(conn, NULL, rc);
+        }
+      }
     }
   }
   free(data);
@@ -497,7 +516,8 @@ napi_value _ziti_dial(napi_env env, const napi_callback_info info) {
 
   // Connect to the service
   ZITI_NODEJS_LOG(DEBUG, "calling ziti_dial: %p", ztx);
-  rc = ziti_dial(conn, ServiceName, on_connect, on_data);
+  // the data callback is set once JavaScript has the connection (see CallJs_on_connect)
+  rc = ziti_dial(conn, ServiceName, on_connect, NULL);
   if (rc != ZITI_OK) {
     // on_connect will not be called
     dial_close(conn);
