@@ -36,7 +36,7 @@ if (ZITI_SDK_DIR)
 else (ZITI_SDK_DIR)
     FetchContent_Declare(ziti
             GIT_REPOSITORY https://github.com/openziti/ziti-sdk-c.git
-            GIT_TAG 1.25.0
+            GIT_TAG 1.26.0
     )
     FetchContent_MakeAvailable(ziti)
 endif ()
