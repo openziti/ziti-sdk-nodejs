@@ -70,7 +70,31 @@ async function rejected(...args) {
     throw new Error(`expected the request to be rejected: ${JSON.stringify(args[0])}`);
 }
 
+/** ziti.listen as a promise of the status that on_listen reports (0 once bound) */
+const listen = (name) => new Promise((resolve) => ziti.listen(name, 1, resolve, () => {}, () => {}, () => {}));
+
 const scenarios = {
+    // run with the identity of the server (see ../exit.test.mjs): the context is shut down while the listener is up.
+    // The SDK reports a bind at once, before any router has answered it, so this shuts down a listener that may not
+    // be bound on any channel yet.
+    "listen": async () => {
+        const status = await listen(service);
+        if (status !== 0) throw new Error(`could not bind ${service}: ${status}`);
+    },
+    // run with the identity of the server: the test dials the service once LISTENING is printed, and the context is
+    // shut down with the client it accepted still open (JavaScript never closes it)
+    "listen-client": async () => {
+        await new Promise((resolve, reject) => ziti.listen(service, 1,
+            (status) => status === 0 ? console.log("LISTENING") : reject(new Error(`could not bind ${service}: ${status}`)),
+            ({ status }) => { if (status === 0) resolve(); },
+            () => {}, () => {}));
+        console.log("ACCEPTED");
+    },
+    // the service is not there: the bind fails, and JavaScript has no connection to close
+    "listen-fails": async () => {
+        const status = await listen(service);
+        if (status === 0) throw new Error(`expected the bind of ${service} to fail`);
+    },
     "service-available": async () => {
         await new Promise((resolve) => ziti.serviceAvailable(service, resolve));
     },
