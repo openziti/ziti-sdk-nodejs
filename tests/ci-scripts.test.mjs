@@ -199,3 +199,110 @@ describe('check-ziti-version.sh', { skip }, () => {
     assert.match(r.output, /ziti CLI is v2\.0\.8, expected v2\.0\.9/);
   });
 });
+
+describe('close-released-issues.sh', { skip }, () => {
+  const close = 'close-released-issues.sh';
+  const repo = 'openziti/ziti-sdk-nodejs';
+  const issue = (number, state, title, other = repo) => ({ number, state, title, repository: { nameWithOwner: other } });
+
+  // a `gh` that answers from canned API responses (applying --jq to them as gh does) and logs each issue it closes
+  function withGh(t, { releases = [['0.30.1', '2026-12-09T00:00:00Z'], ['0.31.0', '2026-12-23T00:00:00Z']], prs = {} } = {}) {
+    const s = setup(t);
+    const fix = s.file('fixtures');
+    fs.mkdirSync(fix);
+    const put = (name, value) => fs.writeFileSync(path.join(fix, name), JSON.stringify(value));
+    put('releases.json', releases.map(([tagName, publishedAt]) => ({ tagName, publishedAt })));
+    const shas = Object.keys(prs).map((pr) => `sha${pr}`);
+    put('compare.json', { commits: shas.map((sha) => ({ sha })) });
+    for (const [pr, issues] of Object.entries(prs)) {
+      put(`pulls-sha${pr}.json`, [{ number: Number(pr), merged_at: '2026-12-20T00:00:00Z' }]);
+      put(`pr-${pr}.json`, { data: { repository: { pullRequest: { closingIssuesReferences: { nodes: issues } } } } });
+    }
+    fs.writeFileSync(s.file('bin', 'gh'), `#!/bin/bash
+fix=${JSON.stringify(fix)}
+jqf=; prev=; pr=
+for a in "$@"; do
+  [ "$prev" = --jq ] && jqf=$a
+  case "$a" in pr=*) pr=\${a#pr=} ;; esac
+  prev=$a
+done
+case "$1 $2" in
+  "release view") out=$(jq --arg t "$3" '.[] | select(.tagName == $t) | {publishedAt, url: "https://example.test/\\(.tagName)"}' "$fix/releases.json") ;;
+  "release list") out=$(cat "$fix/releases.json") ;;
+  "api graphql") out=$(cat "$fix/pr-$pr.json") ;;
+  "api --paginate") out=$(cat "$fix/compare.json") ;;
+  "api repos/"*) sha=\${2#repos/*/commits/}; out=$(cat "$fix/pulls-\${sha%/pulls}.json") ;;
+  "issue close") echo "$3" >> "$fix/closed.log"; exit 0 ;;
+  *) echo "unexpected gh $*" >&2; exit 99 ;;
+esac
+if [ -n "$jqf" ]; then jq -r "$jqf" <<<"$out"; else echo "$out"; fi
+`, { mode: 0o755 });
+    const run = (env = {}) => {
+      const summary = s.file('summary.md');
+      const r = s.run(close, ['0.31.0'], { GH_REPO: repo, GITHUB_STEP_SUMMARY: summary, ...env });
+      const closed = fs.existsSync(path.join(fix, 'closed.log')) ? fs.readFileSync(path.join(fix, 'closed.log'), 'utf8').split('\n').filter(Boolean) : [];
+      return { ...r, closed, summary: fs.existsSync(summary) ? fs.readFileSync(summary, 'utf8') : null };
+    };
+    return run;
+  }
+
+  test('closes the open issues and writes a table of every linked issue to the step summary', (t) => {
+    const run = withGh(t, {
+      prs: {
+        192: [issue(96, 'OPEN', 'who is calling'), issue(97, 'OPEN', 'caller | id')],
+        199: [issue(196, 'OPEN', 'https agent sends plain HTTP'), issue(97, 'OPEN', 'caller | id')],
+        200: [],
+        208: [issue(197, 'CLOSED', 'falls back to a direct connection'), issue(5, 'OPEN', 'elsewhere', 'openziti/ziti-sdk-c')],
+      },
+    });
+    const r = run();
+    assert.equal(r.status, 0, r.output);
+    assert.deepEqual(r.closed, ['96', '97', '196']);
+    const u = (n, other = repo) => `https://github.com/${other}/issues/${n}`;
+    const p = (n) => `[#${n}](https://github.com/${repo}/pull/${n})`;
+    assert.equal(r.summary, [
+      '### Issues fixed in 0.31.0',
+      '',
+      '4 PRs since 0.30.1.',
+      '',
+      '| Issue | Title | Fixed by | Result |',
+      '|---|---|---|---|',
+      `| [openziti/ziti-sdk-c#5](${u(5, 'openziti/ziti-sdk-c')}) | elsewhere | ${p(208)} | left open: another repository |`,
+      `| [#96](${u(96)}) | who is calling | ${p(192)} | closed |`,
+      `| [#97](${u(97)}) | caller \\| id | ${p(192)}, ${p(199)} | closed |`,
+      `| [#196](${u(196)}) | https agent sends plain HTTP | ${p(199)} | closed |`,
+      `| [#197](${u(197)}) | falls back to a direct connection | ${p(208)} | already closed |`,
+      '',
+    ].join('\n'));
+  });
+
+  test('a dry run closes nothing and says what it would close', (t) => {
+    const run = withGh(t, { prs: { 192: [issue(96, 'OPEN', 'who is calling')] } });
+    const r = run({ DRY_RUN: '1' });
+    assert.equal(r.status, 0, r.output);
+    assert.deepEqual(r.closed, []);
+    assert.match(r.summary, /\| \[#96\]\(.*\) \| who is calling \| .* \| would close \|/);
+  });
+
+  test('says so when no PR links an issue', (t) => {
+    const run = withGh(t, { prs: { 200: [] } });
+    const r = run();
+    assert.equal(r.status, 0, r.output);
+    assert.equal(r.summary, '### Issues fixed in 0.31.0\n\n1 PR since 0.30.1. None of them links an issue.\n');
+  });
+
+  test('says so when there is no earlier release', (t) => {
+    const run = withGh(t, { releases: [['0.31.0', '2026-12-23T00:00:00Z']] });
+    const r = run();
+    assert.equal(r.status, 0, r.output);
+    assert.equal(r.summary, '### Issues fixed in 0.31.0\n\nNo release before 0.31.0: no issues to close.\n');
+  });
+
+  test('writes no summary outside of Actions', (t) => {
+    const run = withGh(t, { prs: { 192: [issue(96, 'OPEN', 'who is calling')] } });
+    const r = run({ GITHUB_STEP_SUMMARY: '' });
+    assert.equal(r.status, 0, r.output);
+    assert.equal(r.summary, null);
+    assert.match(r.stdout, /#96 close/);
+  });
+});
